@@ -20,6 +20,7 @@ from dashboard import (
     compute_error_overlay,
     compute_viewport_dimensions,
     extract_slice_bundle,
+    format_p_value,
     load_dashboard_artifacts,
     render_entropy_colorbar_png,
     render_single_viewport,
@@ -176,6 +177,10 @@ def test_failure_detection_metrics_single_class_safe() -> None:
     single_metrics = compute_failure_detection_metrics(single_class)
     assert single_metrics["auroc"] is None
     assert single_metrics["average_precision"] is None
+
+    assert format_p_value(4.663e-10) == "p < 0.001 (4.66e-10)"
+    assert format_p_value(0.0421) == "p = 0.0421"
+    assert format_p_value(None) == "Unavailable"
 
 
 def _write_minimal_bundle(bundle_dir: Path) -> None:

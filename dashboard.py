@@ -358,8 +358,8 @@ def compute_viewport_dimensions(
     """Compute identical viewport (vp_w, vp_h) and centered image (img_w, img_h) in CSS pixels."""
     rows, cols = slice_shape
     scale = float(np.clip(zoom_pct, MIN_ZOOM_PCT, MAX_ZOOM_PCT)) / 100.0
-    base_w = 500 if is_focused else 330
-    base_max_img_h = 420 if is_focused else 265
+    base_w = 560 if is_focused else 390
+    base_max_img_h = 460 if is_focused else 310
 
     max_img_w = max(140, int(round(base_w * scale)) - 18)
     max_img_h = max(120, int(round(base_max_img_h * scale)))
@@ -371,9 +371,9 @@ def compute_viewport_dimensions(
         img_h = max_img_h
         img_w = max(80, int(round(img_h / phys_ratio)))
 
-    min_vp_w = int(round((340 if is_focused else 260) * scale))
+    min_vp_w = int(round((380 if is_focused else 305) * scale))
     vp_w = max(min_vp_w, img_w + 18)
-    title_bar_px = 28
+    title_bar_px = 30
     bottom_pad_px = 8
     vp_h = img_h + title_bar_px + bottom_pad_px
     return vp_w, vp_h, img_w, img_h
@@ -419,12 +419,12 @@ def render_single_viewport(
     ax = fig.add_axes([ax_left, ax_bottom, ax_w, ax_h])
     fig.text(
         0.5,
-        1.0 - (14.0 / vp_h),
+        1.0 - (15.0 / vp_h),
         title,
         ha="center",
         va="center",
         color=BRAND_WARM_IVORY,
-        fontsize=9.5,
+        fontsize=10.5,
         fontweight="bold",
     )
 
@@ -511,7 +511,7 @@ def render_single_viewport(
     for spine in ax.spines.values():
         spine.set_edgecolor(VIEWPORT_BORDER)
 
-    orient_box = {"facecolor": "#111215", "alpha": 0.82, "edgecolor": "none", "pad": 1.4}
+    orient_box = {"facecolor": "#0E0F12", "alpha": 0.86, "edgecolor": "none", "pad": 1.7}
     for pos, label, va, ha in (
         ((0.025, 0.5), xl, "center", "left"),
         ((0.975, 0.5), xr, "center", "right"),
@@ -524,7 +524,7 @@ def render_single_viewport(
             label,
             transform=ax.transAxes,
             color=BRAND_WARM_IVORY,
-            fontsize=8.0,
+            fontsize=8.8,
             fontweight="bold",
             va=va,
             ha=ha,
@@ -584,15 +584,25 @@ def render_viewport_png(
     return buf.getvalue()
 
 
+def format_p_value(p_value: float | None) -> str:
+    """Format correlation p-values cleanly without misleading rounded zero."""
+    if p_value is None:
+        return "Unavailable"
+    val = float(p_value)
+    if val < 0.001:
+        return f"p < 0.001 ({val:.2e})"
+    return f"p = {val:.4f}"
+
+
 def render_entropy_colorbar_png(cmap_name: str = "plasma", width_px: int = 600) -> bytes:
     """Render a shared horizontal fixed 0.0-1.0 entropy colorbar matching dark viewports."""
     bar_w = max(320, int(width_px))
-    bar_h = 46
+    bar_h = 52
     fig = plt.figure(figsize=(bar_w / 72.0, bar_h / 72.0), facecolor=VIEWPORT_BG, dpi=VIEWPORT_DPI)
     fig.patch.set_edgecolor(VIEWPORT_BORDER)
     fig.patch.set_linewidth(1.5)
 
-    cax = fig.add_axes([0.06, 0.54, 0.88, 0.22])
+    cax = fig.add_axes([0.06, 0.52, 0.88, 0.22])
     cb = ColorbarBase(
         cax,
         cmap=plt.get_cmap(cmap_name),
@@ -601,16 +611,16 @@ def render_entropy_colorbar_png(cmap_name: str = "plasma", width_px: int = 600) 
     )
     cb.set_ticks([0.0, 0.25, 0.50, 0.75, 1.0])
     cb.set_ticklabels(["0.00", "0.25", "0.50", "0.75", "1.00"])
-    cb.ax.tick_params(colors=BRAND_WARM_IVORY, labelsize=7.5, length=3, pad=2)
+    cb.ax.tick_params(colors=BRAND_WARM_IVORY, labelsize=8.2, length=3, pad=2)
     cb.outline.set_edgecolor("#444750")
     fig.text(
         0.5,
-        0.87,
+        0.86,
         "Normalized predictive entropy (fixed scale: 0.00 to 1.00)",
         ha="center",
         va="center",
         color=BRAND_WARM_IVORY,
-        fontsize=8.0,
+        fontsize=8.8,
         fontweight="bold",
     )
 
@@ -1147,7 +1157,9 @@ def main() -> None:
             border=True,
             height="stretch",
             help=(
-                "Low-quality cases captured by uncertainty ranking at the selected review capacity."
+                "Low-quality cases captured at the requested capacity "
+                f"(actual integer workload: {sim_active['n_reviewed']} of "
+                f"{sim_active['n_total']} volumes, {sim_active['review_workload_pct']:.1f}%)."
             ),
         )
 
@@ -1161,21 +1173,19 @@ def main() -> None:
         if fd_metrics.get("spearman_rho") is not None
         else "Unavailable"
     )
-    p_str = (
-        f"{fd_metrics['spearman_p_value']:.4f}"
-        if fd_metrics.get("spearman_p_value") is not None
-        else "Unavailable"
-    )
+    p_formatted = format_p_value(fd_metrics.get("spearman_p_value"))
     auroc_kf = (
         f"{fd_metrics['auroc']:.3f}" if fd_metrics.get("auroc") is not None else "Unavailable"
     )
     st.markdown(
-        f"**Key finding:** On the {test_metrics['n_cases']} frozen Task01 full-brain FLAIR test "
-        f"cases, mean Whole Tumour Dice is **{test_metrics['mean_foreground_dice']:.4f}** "
-        f"(mean valid HD95 **{hd95_str}**). Single-pass predictive entropy shows Spearman error "
-        f"correlation **rho = {rho_str}** (p = {p_str}, failure-detection AUROC **{auroc_kf}**); "
-        f"at a 20% review budget ({sim_20['n_reviewed']} flagged), uncertainty ranking "
-        f"captures **{sim_20['low_quality_captured']} of {sim_20['low_quality_total']}** "
+        f"**Key finding (exploratory internal benchmark):** On the {test_metrics['n_cases']} "
+        f"frozen Task01 full-brain FLAIR test volumes, mean Whole Tumour Dice is "
+        f"**{test_metrics['mean_foreground_dice']:.4f}** (mean valid HD95 **{hd95_str}**). "
+        "Single-pass predictive entropy shows Spearman error correlation "
+        f"**rho = {rho_str}** ({p_formatted}, failure-detection AUROC **{auroc_kf}**); at a "
+        f"requested 20% review budget (actual integer workload: **{sim_20['n_reviewed']} of "
+        f"{sim_20['n_total']}** volumes, {sim_20['review_workload_pct']:.1f}%), uncertainty "
+        f"ranking flags **{sim_20['low_quality_captured']} of {sim_20['low_quality_total']}** "
         f"low-quality cases vs **{sim_20['expected_random_captured']:.2f}** expected randomly."
     )
 
@@ -1418,7 +1428,7 @@ def main() -> None:
             is_focused=False,
         )
         vp_w = vp_dims[0]
-        grid_w = min(1280, (2 * vp_w) + 20)
+        grid_w = min(1280, (2 * vp_w) + 16)
         order = ("mri", "seg", "uncertainty", "eval")
         with st.container(horizontal_alignment="center"):
             with st.container(width=grid_w):
@@ -1450,7 +1460,7 @@ def main() -> None:
                             width=vp_w,
                             alt=f"{v_title} ({plane} #{slice_idx}) for {selected_case}.",
                         )
-                cbar_w = min(grid_w, 600)
+                cbar_w = min(grid_w, 640)
                 cbar_png = render_entropy_colorbar_png(cmap_name=uncertainty_cmap, width_px=cbar_w)
                 with st.container(horizontal_alignment="center"):
                     st.image(
@@ -1611,12 +1621,14 @@ def main() -> None:
     cap20_pct = (sim_20["capture_rate"] or 0.0) * 100.0
     rnd20_pct = (sim_20["expected_random_capture_rate"] or 0.0) * 100.0
     st.caption(
-        f"Predefined 20% review budget: uncertainty ranking flags {sim_20['n_reviewed']} of "
-        f"{sim_20['n_total']} cases and captures {sim_20['low_quality_captured']} of "
-        f"{sim_20['low_quality_total']} low-quality outputs ({cap20_pct:.1f}%) vs "
-        f"{sim_20['expected_random_captured']:.2f} ({rnd20_pct:.1f}%) expected under random "
-        f"selection. Hypothetical workload estimate at {minutes_per_case:.1f} min/case: "
-        f"{est_flag_min:.1f} min flagged vs {est_all_min:.1f} min for full manual review."
+        f"Requested 20% review budget (actual integer workload: {sim_20['n_reviewed']} of "
+        f"{sim_20['n_total']} volumes, {sim_20['review_workload_pct']:.1f}%): uncertainty ranking "
+        f"captures {sim_20['low_quality_captured']} of {sim_20['low_quality_total']} "
+        f"low-quality outputs ({cap20_pct:.1f}%) vs {sim_20['expected_random_captured']:.2f} "
+        f"({rnd20_pct:.1f}%) expected under random selection, leaving "
+        f"{sim_20['low_quality_unreviewed']} low-quality cases unreviewed. Hypothetical workload "
+        f"estimate at {minutes_per_case:.1f} min/case: {est_flag_min:.1f} min flagged vs "
+        f"{est_all_min:.1f} min for full manual review."
     )
 
     cap_curve = compute_review_capture_curve(df)
@@ -1693,7 +1705,7 @@ def main() -> None:
         ),
         "Uncertainty-error Spearman correlation": (
             f"rho = {_fmt_opt(fd_metrics['spearman_rho'], '.4f')} "
-            f"(p = {_fmt_opt(fd_metrics['spearman_p_value'], '.4f')})"
+            f"({format_p_value(fd_metrics.get('spearman_p_value'))})"
         ),
         "Failure detection AUROC / Average Precision": f"{auroc_str} / {ap_str}",
         "Empty-mask safeguard triggered": f"{test_metrics['empty_prediction_count']} cases",
