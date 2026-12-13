@@ -1,4 +1,4 @@
-"""ScanMagnify - Medical Imaging Quality Intelligence interactive dashboard."""
+"""ScanMagnify - Medical Imaging Quality Intelligence interactive workstation."""
 
 from __future__ import annotations
 
@@ -32,12 +32,22 @@ BRAND_WARM_TAUPE = "#A9A19C"
 BRAND_DARK_ESPRESSO = "#1C0908"
 BRAND_CANVAS = "#FAF9F7"
 
+VIEWPORT_BG = "#16171A"
+VIEWPORT_BORDER = "#2B2D33"
+
 COLOR_PETROL_BLUE = "#376F85"
 COLOR_MUTED_TEAL = "#318579"
 COLOR_TERRACOTTA = "#BE624D"
 COLOR_OCHRE = "#C49A45"
+COLOR_POSTERIOR_AMBER = "#E6B450"
 COLOR_SLATE_BLUE = "#687B9E"
 COLOR_SAGE_GREEN = "#829B85"
+
+RGB_TEAL = (0.192, 0.522, 0.475)
+RGB_AMBER = (0.902, 0.706, 0.314)
+RGB_SAGE = (0.510, 0.608, 0.522)
+RGB_SLATE = (0.408, 0.482, 0.620)
+RGB_TERRACOTTA = (0.745, 0.384, 0.302)
 
 REQUIRED_ARTIFACT_FILES = (
     "evaluation_summary.json",
@@ -65,21 +75,21 @@ PLANE_CONFIG: dict[str, dict[str, Any]] = {
         "axis": 2,
         "col_key": "default_axial",
         "labels": ("L", "R", "P", "A"),
-        "subtitle": "L-R, P-A",
     },
     "Coronal": {
         "axis": 1,
         "col_key": "default_coronal",
         "labels": ("L", "R", "I", "S"),
-        "subtitle": "L-R, I-S",
     },
     "Sagittal": {
         "axis": 0,
         "col_key": "default_sagittal",
         "labels": ("P", "A", "I", "S"),
-        "subtitle": "P-A, I-S",
     },
 }
+
+WINDOW_PRESETS = ("Auto (1-99.5%)", "Soft (0.5-99.9%)", "High contrast (5-95%)", "Custom")
+EVAL_VIEW_MODES = ("Ref contours", "FG error", "Class error")
 
 
 def _has_required_files(directory: Path) -> bool:
@@ -149,7 +159,6 @@ def resolve_artifact_config(
             "label": "Public demo - precomputed research examples",
         }
 
-    # Auto mode: prefer complete local research artifacts, otherwise clean public demo bundle.
     if _has_required_files(artifacts_dir):
         return {
             "mode": "research",
@@ -231,6 +240,74 @@ def get_cached_artifacts(
     return load_dashboard_artifacts(Path(data_dir_str))
 
 
+def compute_display_window(
+    volume: np.ndarray,
+    preset: str = "Auto (1-99.5%)",
+    custom_level: float = 0.0,
+    custom_width: float = 4.0,
+) -> tuple[float, float]:
+    """Compute display-only intensity window (vmin, vmax) without modifying source data."""
+    if preset == "Custom":
+        half_w = max(float(custom_width) / 2.0, 1e-3)
+        return float(custom_level - half_w), float(custom_level + half_w)
+
+    if preset == "Soft (0.5-99.9%)":
+        p_low, p_high = 0.5, 99.9
+    elif preset == "High contrast (5-95%)":
+        p_low, p_high = 5.0, 95.0
+    else:
+        p_low, p_high = 1.0, 99.5
+
+    vmin = float(np.percentile(volume, p_low))
+    vmax = float(np.percentile(volume, p_high))
+    if vmax <= vmin:
+        vmax = vmin + 1.0
+    return vmin, vmax
+
+
+def compute_error_overlay(
+    sl_pred: np.ndarray,
+    sl_gt: np.ndarray,
+    mode: str,
+    opacity: float,
+) -> np.ndarray:
+    """Build RGBA error overlay for evaluation-only comparison.
+
+    Modes:
+    - 'FG error': aggregates foreground classes (pred > 0 vs gt > 0).
+    - 'Class error': evaluates exact class match and distinguishes Anterior/Posterior swaps.
+    """
+    if sl_pred.shape != sl_gt.shape:
+        raise ValueError(f"Shape mismatch: pred {sl_pred.shape} vs gt {sl_gt.shape}")
+
+    rgba = np.zeros((*sl_pred.shape, 4), dtype=np.float32)
+    tp_alpha = float(np.clip(opacity * 0.65, 0.15, 0.85))
+    err_alpha = float(np.clip(opacity + 0.25, 0.35, 0.95))
+
+    if mode == "FG error":
+        pred_fg = sl_pred > 0
+        gt_fg = sl_gt > 0
+        rgba[pred_fg & gt_fg] = [*RGB_SAGE, tp_alpha]
+        rgba[pred_fg & (~gt_fg)] = [*RGB_SLATE, err_alpha]
+        rgba[(~pred_fg) & gt_fg] = [*RGB_TERRACOTTA, err_alpha]
+        return rgba
+
+    if mode == "Class error":
+        fg_both = (sl_pred > 0) & (sl_gt > 0)
+        exact_match = fg_both & (sl_pred == sl_gt)
+        class_swap = fg_both & (sl_pred != sl_gt)
+        fp_bg = (sl_pred > 0) & (sl_gt == 0)
+        fn_bg = (sl_pred == 0) & (sl_gt > 0)
+
+        rgba[exact_match] = [*RGB_SAGE, tp_alpha]
+        rgba[class_swap] = [*RGB_AMBER, err_alpha]
+        rgba[fp_bg] = [*RGB_SLATE, err_alpha]
+        rgba[fn_bg] = [*RGB_TERRACOTTA, err_alpha]
+        return rgba
+
+    raise ValueError(f"Unsupported error overlay mode: {mode}")
+
+
 def extract_slice_bundle(
     viewer_arrays: dict[str, np.ndarray],
     case_id: str,
@@ -269,158 +346,243 @@ def extract_slice_bundle(
     return sl_img, sl_pred, sl_gt, sl_ent, aspect
 
 
-def render_mri_triptych(
+def compute_viewport_figsize(
+    slice_shape: tuple[int, int],
+    aspect: float,
+    fig_width_in: float = 5.4,
+) -> tuple[float, float]:
+    """Size figure proportionally to slice aspect ratio to eliminate empty dark borders."""
+    rows, cols = slice_shape
+    phys_ratio = (rows * aspect) / max(cols, 1)
+    fig_height = float(np.clip(fig_width_in * 0.88 * phys_ratio + 0.45, 3.1, 4.4))
+    return fig_width_in, fig_height
+
+
+def render_single_viewport(
     sl_img: np.ndarray,
     sl_pred: np.ndarray,
     sl_gt: np.ndarray,
     sl_ent: np.ndarray,
     aspect: float,
     plane: str,
-    slice_idx: int,
-    overlay_opacity: float,
-    eval_overlay: str,
-    full_image_for_window: np.ndarray,
+    vmin: float,
+    vmax: float,
+    viewport_kind: str,
+    title: str,
+    overlay_opacity: float = 0.45,
+    show_contours: bool = True,
+    smooth_display: bool = True,
+    eval_mode: str = "Ref contours",
+    uncertainty_view: str = "Heatmap over MRI",
+    uncertainty_cmap: str = "inferno",
+    uncertainty_opacity: float = 0.78,
+    figsize: tuple[float, float] = (5.4, 3.8),
 ) -> plt.Figure:
-    """Render synchronized 3-panel medical image viewer on a dark canvas."""
-    cfg = PLANE_CONFIG[plane]
-    xl, xr, yb, yt = cfg["labels"]
+    """Render one synchronized workstation viewport on a dark charcoal canvas."""
+    if viewport_kind not in {"mri", "seg", "uncertainty", "eval"}:
+        raise ValueError(f"Unknown viewport_kind: {viewport_kind}")
 
-    vmin = float(np.percentile(full_image_for_window, 1.0))
-    vmax = float(np.percentile(full_image_for_window, 99.5))
-    if vmax <= vmin:
-        vmax = vmin + 1.0
+    xl, xr, yb, yt = PLANE_CONFIG[plane]["labels"]
+    img_interp = "bilinear" if smooth_display else "nearest"
 
-    fig, axes = plt.subplots(
-        1,
-        3,
-        figsize=(12.2, 4.1),
-        facecolor="#111111",
-        gridspec_kw={"width_ratios": [1.0, 1.0, 1.12], "wspace": 0.08},
-    )
+    fig, ax = plt.subplots(figsize=figsize, facecolor=VIEWPORT_BG, dpi=150)
+    ax.set_facecolor(VIEWPORT_BG)
 
-    # Panel 1: Pure grayscale MRI (never tinted Burgundy)
-    ax0 = axes[0]
-    ax0.set_facecolor("#111111")
-    ax0.imshow(sl_img, cmap="gray", origin="lower", aspect=aspect, vmin=vmin, vmax=vmax)
-    ax0.set_title(f"Original MRI ({plane} #{slice_idx})", color="#ECE8E7", fontsize=10.5, pad=8)
-
-    # Panel 2: Predicted segmentation overlay (+ optional evaluation-only layer)
-    ax1 = axes[1]
-    ax1.set_facecolor("#111111")
-    ax1.imshow(sl_img, cmap="gray", origin="lower", aspect=aspect, vmin=vmin, vmax=vmax)
-
-    if eval_overlay == "Error FP/FN (eval)":
-        pred_fg = sl_pred > 0
-        gt_fg = sl_gt > 0
-        err_rgba = np.zeros((*sl_pred.shape, 4), dtype=np.float32)
-        err_rgba[pred_fg & gt_fg] = [0.51, 0.61, 0.52, overlay_opacity * 0.7]  # TP: Sage
-        err_rgba[pred_fg & (~gt_fg)] = [0.41, 0.48, 0.62, min(0.95, overlay_opacity + 0.2)]  # FP
-        err_rgba[(~pred_fg) & gt_fg] = [0.75, 0.38, 0.30, min(0.95, overlay_opacity + 0.2)]  # FN
-        ax1.imshow(err_rgba, origin="lower", aspect=aspect)
-        ax1.set_title("Error map vs reference (eval-only)", color="#ECE8E7", fontsize=10.5, pad=8)
+    if viewport_kind == "uncertainty" and uncertainty_view == "Entropy only":
+        ent_im = ax.imshow(
+            sl_ent,
+            cmap=uncertainty_cmap,
+            origin="lower",
+            aspect=aspect,
+            vmin=0.0,
+            vmax=1.0,
+            interpolation="nearest",
+        )
+        cbar = fig.colorbar(ent_im, ax=ax, fraction=0.046, pad=0.03)
+        cbar.set_ticks([0.0, 0.25, 0.5, 0.75, 1.0])
+        cbar.ax.tick_params(colors=BRAND_WARM_IVORY, labelsize=8.5)
+        cbar.outline.set_edgecolor("#444750")
     else:
-        seg_rgba = np.zeros((*sl_pred.shape, 4), dtype=np.float32)
-        seg_rgba[sl_pred == 1] = [0.192, 0.522, 0.475, overlay_opacity]  # Anterior #318579
-        seg_rgba[sl_pred == 2] = [0.769, 0.604, 0.271, overlay_opacity]  # Posterior #C49A45
-        ax1.imshow(seg_rgba, origin="lower", aspect=aspect)
-        if eval_overlay == "Ref contour (eval)":
-            ax1.contour(
-                (sl_gt == 1).astype(float),
-                levels=[0.5],
-                colors=["#7CE0D3"],
-                linewidths=1.2,
+        ax.imshow(
+            sl_img,
+            cmap="gray",
+            origin="lower",
+            aspect=aspect,
+            vmin=vmin,
+            vmax=vmax,
+            interpolation=img_interp,
+        )
+
+        if viewport_kind == "seg":
+            seg_rgba = np.zeros((*sl_pred.shape, 4), dtype=np.float32)
+            seg_rgba[sl_pred == 1] = [*RGB_TEAL, overlay_opacity]
+            seg_rgba[sl_pred == 2] = [*RGB_AMBER, overlay_opacity]
+            ax.imshow(seg_rgba, origin="lower", aspect=aspect, interpolation="nearest")
+            if show_contours:
+                if np.any(sl_pred == 1):
+                    ax.contour(
+                        (sl_pred == 1).astype(float),
+                        levels=[0.5],
+                        colors=["#6FE3D2"],
+                        linewidths=1.0,
+                        origin="lower",
+                    )
+                if np.any(sl_pred == 2):
+                    ax.contour(
+                        (sl_pred == 2).astype(float),
+                        levels=[0.5],
+                        colors=["#FFE08C"],
+                        linewidths=1.0,
+                        origin="lower",
+                    )
+
+        elif viewport_kind == "uncertainty":
+            # Keep background near-zero entropy transparent so anatomy remains visible underneath.
+            alpha_map = np.where(sl_ent >= 0.02, float(uncertainty_opacity), 0.0).astype(np.float32)
+            ent_im = ax.imshow(
+                sl_ent,
+                cmap=uncertainty_cmap,
                 origin="lower",
+                aspect=aspect,
+                vmin=0.0,
+                vmax=1.0,
+                alpha=alpha_map,
+                interpolation="nearest",
             )
-            ax1.contour(
-                (sl_gt == 2).astype(float),
-                levels=[0.5],
-                colors=["#FFE09B"],
-                linewidths=1.2,
-                origin="lower",
-            )
-            ax1.set_title(
-                "Prediction + reference contour (eval-only)",
-                color="#ECE8E7",
-                fontsize=10.5,
-                pad=8,
+            cbar = fig.colorbar(ent_im, ax=ax, fraction=0.046, pad=0.03)
+            cbar.set_ticks([0.0, 0.25, 0.5, 0.75, 1.0])
+            cbar.ax.tick_params(colors=BRAND_WARM_IVORY, labelsize=8.5)
+            cbar.outline.set_edgecolor("#444750")
+
+        elif viewport_kind == "eval":
+            if eval_mode == "Ref contours":
+                seg_rgba = np.zeros((*sl_pred.shape, 4), dtype=np.float32)
+                seg_rgba[sl_pred == 1] = [*RGB_TEAL, overlay_opacity * 0.85]
+                seg_rgba[sl_pred == 2] = [*RGB_AMBER, overlay_opacity * 0.85]
+                ax.imshow(seg_rgba, origin="lower", aspect=aspect, interpolation="nearest")
+                if np.any(sl_gt == 1):
+                    ax.contour(
+                        (sl_gt == 1).astype(float),
+                        levels=[0.5],
+                        colors=["#9CF7EA"],
+                        linewidths=1.35,
+                        origin="lower",
+                    )
+                if np.any(sl_gt == 2):
+                    ax.contour(
+                        (sl_gt == 2).astype(float),
+                        levels=[0.5],
+                        colors=["#FFE8A3"],
+                        linewidths=1.35,
+                        origin="lower",
+                    )
+            else:
+                err_rgba = compute_error_overlay(
+                    sl_pred,
+                    sl_gt,
+                    mode=eval_mode,
+                    opacity=overlay_opacity,
+                )
+                ax.imshow(err_rgba, origin="lower", aspect=aspect, interpolation="nearest")
+
+    ax.set_title(title, color=BRAND_WARM_IVORY, fontsize=10.5, fontweight="bold", pad=7)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_edgecolor(VIEWPORT_BORDER)
+
+    orient_box = {"facecolor": "#111215", "alpha": 0.78, "edgecolor": "none", "pad": 1.6}
+    for pos, label, va, ha in (
+        ((0.025, 0.5), xl, "center", "left"),
+        ((0.975, 0.5), xr, "center", "right"),
+        ((0.5, 0.03), yb, "bottom", "center"),
+        ((0.5, 0.97), yt, "top", "center"),
+    ):
+        ax.text(
+            pos[0],
+            pos[1],
+            label,
+            transform=ax.transAxes,
+            color=BRAND_WARM_IVORY,
+            fontsize=8.5,
+            fontweight="bold",
+            va=va,
+            ha=ha,
+            bbox=orient_box,
+        )
+
+    right_margin = 0.89 if viewport_kind == "uncertainty" else 0.985
+    fig.subplots_adjust(left=0.015, right=right_margin, top=0.90, bottom=0.025)
+    return fig
+
+
+def _render_swatch_legend(eval_mode: str, show_uncertainty: bool = True) -> None:
+    """Render a visual color-swatch legend without printing raw HEX codes."""
+    items: list[tuple[str, str, str]] = [
+        (COLOR_MUTED_TEAL, "Anterior hippocampus (pred)", "solid"),
+        (COLOR_POSTERIOR_AMBER, "Posterior hippocampus (pred)", "solid"),
+    ]
+    if eval_mode == "Ref contours":
+        items.append(("#9CF7EA", "Reference contour (eval-only)", "outline"))
+    elif eval_mode == "FG error":
+        items.extend(
+            [
+                (COLOR_SAGE_GREEN, "Foreground TP (eval-only)", "solid"),
+                (COLOR_SLATE_BLUE, "Foreground FP (eval-only)", "solid"),
+                (COLOR_TERRACOTTA, "Foreground FN (eval-only)", "solid"),
+            ]
+        )
+    else:
+        items.extend(
+            [
+                (COLOR_SAGE_GREEN, "Exact class match (eval-only)", "solid"),
+                (COLOR_POSTERIOR_AMBER, "Anterior/Posterior swap (eval-only)", "solid"),
+                (COLOR_SLATE_BLUE, "False positive bg->fg (eval-only)", "solid"),
+                (COLOR_TERRACOTTA, "False negative fg->bg (eval-only)", "solid"),
+            ]
+        )
+
+    swatches_html = []
+    for color, label, style_kind in items:
+        if style_kind == "outline":
+            box_css = (
+                f"width:12px;height:12px;border:2px solid {color};"
+                "background:#16171A;border-radius:2px;display:inline-block;"
             )
         else:
-            ax1.set_title("Predicted segmentation", color="#ECE8E7", fontsize=10.5, pad=8)
+            box_css = (
+                f"width:12px;height:12px;background:{color};"
+                "border:1px solid rgba(28,9,8,0.25);border-radius:2px;display:inline-block;"
+            )
+        swatches_html.append(
+            "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;"
+            "margin-bottom:4px;'>"
+            f"<span style='{box_css}'></span>"
+            f"<span>{label}</span>"
+            "</span>"
+        )
 
-    # Panel 3: Predictive uncertainty map with FIXED [0.0, 1.0] inferno scale
-    ax2 = axes[2]
-    ax2.set_facecolor("#111111")
-    ent_im = ax2.imshow(
-        sl_ent,
-        cmap="inferno",
-        origin="lower",
-        aspect=aspect,
-        vmin=0.0,
-        vmax=1.0,
+    if show_uncertainty:
+        grad_css = (
+            "width:48px;height:12px;border-radius:2px;display:inline-block;"
+            "background:linear-gradient(90deg,#000004,#57106e,#bb3754,#f98e09,#fcffa4);"
+            "border:1px solid rgba(28,9,8,0.2);"
+        )
+        swatches_html.append(
+            "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:8px;"
+            "margin-bottom:4px;'>"
+            f"<span style='{grad_css}'></span>"
+            "<span>Normalized entropy (fixed 0.0 to 1.0)</span>"
+            "</span>"
+        )
+
+    st.html(
+        "<div style='display:flex;flex-wrap:wrap;align-items:center;font-size:0.84rem;"
+        f"color:{BRAND_DARK_ESPRESSO};background:{BRAND_WARM_IVORY};padding:0.45rem 0.75rem;"
+        f"border:1px solid {BRAND_SOFT_STONE};border-radius:6px;margin-top:0.25rem;'>"
+        + "".join(swatches_html)
+        + "</div>"
     )
-    ax2.set_title("Normalized entropy (0 to 1)", color="#ECE8E7", fontsize=10.5, pad=8)
-    cbar = fig.colorbar(ent_im, ax=ax2, fraction=0.046, pad=0.03)
-    cbar.set_ticks([0.0, 0.25, 0.5, 0.75, 1.0])
-    cbar.ax.tick_params(colors="#ECE8E7", labelsize=8)
-    cbar.outline.set_edgecolor("#555555")
-
-    orient_box = {"facecolor": "#111111", "alpha": 0.72, "edgecolor": "none", "pad": 1.6}
-    for ax in axes:
-        ax.set_xticks([])
-        ax.set_yticks([])
-        for spine in ax.spines.values():
-            spine.set_edgecolor("#2A2A2A")
-        ax.text(
-            0.03,
-            0.5,
-            xl,
-            transform=ax.transAxes,
-            color="#ECE8E7",
-            fontsize=8.5,
-            fontweight="bold",
-            va="center",
-            ha="left",
-            bbox=orient_box,
-        )
-        ax.text(
-            0.97,
-            0.5,
-            xr,
-            transform=ax.transAxes,
-            color="#ECE8E7",
-            fontsize=8.5,
-            fontweight="bold",
-            va="center",
-            ha="right",
-            bbox=orient_box,
-        )
-        ax.text(
-            0.5,
-            0.03,
-            yb,
-            transform=ax.transAxes,
-            color="#ECE8E7",
-            fontsize=8.5,
-            fontweight="bold",
-            va="bottom",
-            ha="center",
-            bbox=orient_box,
-        )
-        ax.text(
-            0.5,
-            0.97,
-            yt,
-            transform=ax.transAxes,
-            color="#ECE8E7",
-            fontsize=8.5,
-            fontweight="bold",
-            va="top",
-            ha="center",
-            bbox=orient_box,
-        )
-
-    fig.subplots_adjust(left=0.02, right=0.95, top=0.89, bottom=0.04)
-    return fig
 
 
 def _base_plotly_layout(
@@ -746,23 +908,27 @@ def build_training_history_chart(history: dict[str, Any]) -> go.Figure:
     return fig
 
 
-def _render_header(mode_cfg: dict[str, Any]) -> None:
+def _render_header(
+    mode_cfg: dict[str, Any],
+    viewer_count: int,
+    total_cases: int,
+) -> None:
     """Render compact Burgundy product header and concise disclosure strip."""
     box_style = (
         f"background:{BRAND_BURGUNDY}; color:{BRAND_CANVAS}; "
-        "padding:1.05rem 1.35rem; border-radius:6px; margin-bottom:0.65rem;"
+        "padding:0.95rem 1.3rem; border-radius:6px; margin-bottom:0.55rem;"
     )
-    title_style = "font-size:1.45rem; font-weight:700; letter-spacing:-0.01em; line-height:1.2;"
-    sub_style = f"font-size:0.95rem; font-weight:500; color:{BRAND_WARM_IVORY}; margin-top:0.15rem;"
-    desc_style = f"font-size:0.85rem; color:{BRAND_WARM_IVORY}; opacity:0.92; margin-top:0.3rem;"
+    title_style = "font-size:1.42rem; font-weight:700; letter-spacing:-0.01em; line-height:1.2;"
+    sub_style = f"font-size:0.93rem; font-weight:500; color:{BRAND_WARM_IVORY}; margin-top:0.12rem;"
+    desc_style = f"font-size:0.84rem; color:{BRAND_WARM_IVORY}; opacity:0.92; margin-top:0.25rem;"
     st.html(
         f"""
         <div style="{box_style}">
             <div style="{title_style}">ScanMagnify</div>
             <div style="{sub_style}">Medical imaging quality intelligence</div>
             <div style="{desc_style}">
-                Explore MRI segmentation, predictive uncertainty, and research
-                quality review priorities.
+                Explore 3D MRI hippocampus segmentation, predictive uncertainty, and
+                research quality review priorities.
             </div>
         </div>
         """
@@ -770,11 +936,14 @@ def _render_header(mode_cfg: dict[str, Any]) -> None:
 
     if mode_cfg["mode"] == "demo":
         mode_text = (
-            "Public demo - precomputed research examples. "
-            "Full model evaluation and reproducibility instructions are available on GitHub."
+            f"Public demo - precomputed research examples ({viewer_count} viewable cropped "
+            f"hippocampus ROIs from {total_cases} frozen benchmark volumes; no live GPU inference)."
         )
     else:
-        mode_text = "Research benchmark - local frozen test artifacts."
+        mode_text = (
+            f"Research benchmark - local frozen test artifacts ({total_cases} cropped "
+            "hippocampus ROIs)."
+        )
 
     st.caption(
         "**Research prototype. Not for diagnosis or clinical decision-making.** "
@@ -787,6 +956,12 @@ def _sync_slice_default(case_df: pd.DataFrame, case_id: str, plane: str) -> None
     row = case_df.loc[case_df["case_id"] == case_id].iloc[0]
     col_key = PLANE_CONFIG[plane]["col_key"]
     st.session_state["viewer_slice"] = int(row[col_key])
+
+
+def _jump_to_case(case_id: str) -> None:
+    """Callback to switch active viewer case and reset slice to its predicted centroid."""
+    st.session_state["viewer_case_id"] = case_id
+    st.session_state["_viewer_ctx"] = None
 
 
 def main() -> None:
@@ -803,21 +978,24 @@ def main() -> None:
         st.error(f"Unable to load ScanMagnify artifacts: {exc}")
         st.stop()
 
-    _render_header(mode_cfg)
+    viewer_df = df[df["in_viewer"]].copy() if "in_viewer" in df.columns else df.copy()
+    viewer_ids = viewer_df["case_id"].tolist()
+
+    _render_header(mode_cfg, viewer_count=len(viewer_ids), total_cases=len(df))
 
     test_metrics = summary["test_metrics"]
     fd_metrics = summary["failure_detection"]
     split_counts = summary.get("split_counts", {})
     dice_cutoff = float(summary["frozen_low_quality_dice_threshold"])
 
-    # Default simulator capacity is 20% illustrative budget (preserved across reruns)
     if "review_capacity_pct" not in st.session_state:
         st.session_state["review_capacity_pct"] = 20
 
     sim_active = simulate_review_policy(df, float(st.session_state["review_capacity_pct"]))
+    sim_20 = simulate_review_policy(df, review_capacity_pct=20.0)
 
     # ------------------------------------------------------------------
-    # Section 1 - Quality overview
+    # Section 1 - Quality overview & core scientific insight
     # ------------------------------------------------------------------
     st.subheader("Quality overview")
     cap_rate_pct = (
@@ -862,111 +1040,194 @@ def main() -> None:
             ),
         )
 
-    st.caption(
-        f"Dataset: Task04 Hippocampus ({summary.get('dataset_license', 'CC-BY-SA 4.0')}) | "
-        f"Splits (volume-level): {split_counts.get('train', '-')} train / "
-        f"{split_counts.get('val', '-')} val / {split_counts.get('test', '-')} test | "
-        f"Frozen validation Q1 Dice cutoff: {dice_cutoff:.3f} | "
-        f"Policy: {summary.get('uncertainty_policy', 'Uncertainty ranking')}"
+    st.markdown(
+        "**Key finding:** Good average segmentation performance does not guarantee reliable "
+        f"failure detection. On the {test_metrics['n_cases']} frozen test cases, mean Dice is "
+        f"**{test_metrics['mean_foreground_dice']:.5f}** "
+        f"(mean HD95 **{test_metrics['hd95_mean_valid_mm']:.4f} mm**), "
+        "yet single-pass predictive entropy shows near-zero error correlation "
+        f"(Spearman **rho = {fd_metrics['spearman_rho']:.4f}**, "
+        f"AUROC **{fd_metrics['auroc']:.3f}**) and at a 20% budget "
+        f"({sim_20['n_reviewed']} flagged) captures **{sim_20['low_quality_captured']} of "
+        f"{sim_20['low_quality_total']}** low-quality cases vs "
+        f"**{sim_20['expected_random_captured']:.2f}** expected randomly."
     )
 
     # ------------------------------------------------------------------
-    # Section 2 - MRI segmentation viewer
+    # Section 2 - 2x2 Medical Imaging Workstation
     # ------------------------------------------------------------------
-    st.subheader("MRI segmentation viewer")
-    viewer_df = df[df["in_viewer"]].copy() if "in_viewer" in df.columns else df.copy()
-    viewer_ids = viewer_df["case_id"].tolist()
-
-    if mode_cfg["mode"] == "demo" and len(viewer_ids) < len(df):
-        st.caption(
-            f"Showing {len(viewer_ids)} representative precomputed test cases across the priority "
-            f"spectrum; aggregate metrics and simulator cover all {len(df)} frozen test cases. "
-            "Cropped 3D hippocampus ROI (T1-weighted MRI), not a whole-brain volume."
-        )
-    else:
-        st.caption("Cropped 3D hippocampus ROI (T1-weighted MRI), not a whole-brain volume.")
+    st.subheader("Medical imaging workstation")
 
     case_labels = {
         row["case_id"]: (
             f"Rank #{int(row['review_rank']):02d} | {row['case_id']} | "
-            f"Uncertainty {row['uncertainty_score']:.3f} | "
-            f"Dice {row['mean_dice']:.3f}"
+            f"Unc {row['uncertainty_score']:.3f} | Dice {row['mean_dice']:.3f}"
         )
         for _, row in viewer_df.iterrows()
     }
 
-    with st.container(horizontal=True, vertical_alignment="bottom"):
-        selected_case = st.selectbox(
-            "Benchmark case (ordered by review priority)",
-            options=viewer_ids,
-            format_func=lambda cid: case_labels[cid],
-            key="viewer_case_id",
-        )
-        plane = st.segmented_control(
-            "Viewing plane",
-            options=["Axial", "Coronal", "Sagittal"],
-            default="Sagittal",
-            selection_mode="single",
-            key="viewer_plane",
-        )
-        if plane is None:
-            plane = "Sagittal"
-        eval_overlay = st.segmented_control(
-            "Evaluation-only overlay",
-            options=[
-                "Prediction",
-                "Ref contour (eval)",
-                "Error FP/FN (eval)",
-            ],
-            default="Prediction",
-            selection_mode="single",
-            key="viewer_eval_overlay",
-        )
-        if eval_overlay is None:
-            eval_overlay = "Prediction"
+    with st.container(border=True):
+        tb_row1 = st.columns([2.4, 1.2, 0.7], vertical_alignment="bottom")
+        with tb_row1[0]:
+            selected_case = st.selectbox(
+                "Benchmark case (ordered by review rank)",
+                options=viewer_ids,
+                format_func=lambda cid: case_labels[cid],
+                key="viewer_case_id",
+            )
+        with tb_row1[1]:
+            plane = st.segmented_control(
+                "Plane",
+                options=["Axial", "Coronal", "Sagittal"],
+                default="Sagittal",
+                selection_mode="single",
+                key="viewer_plane",
+            )
+            if plane is None:
+                plane = "Sagittal"
+        with tb_row1[2]:
+            with st.popover("Display", icon=":material/tune:", width="stretch"):
+                window_preset = st.selectbox(
+                    "MRI intensity window (display only)",
+                    options=WINDOW_PRESETS,
+                    index=0,
+                    key="viewer_window_preset",
+                )
+                custom_level = 0.0
+                custom_width = 4.0
+                if window_preset == "Custom":
+                    w_cols = st.columns(2)
+                    custom_level = w_cols[0].slider(
+                        "Level (z-score)", -2.0, 4.0, 0.5, 0.1, key="viewer_wl_level"
+                    )
+                    custom_width = w_cols[1].slider(
+                        "Width (z-score)", 0.5, 10.0, 4.0, 0.25, key="viewer_wl_width"
+                    )
+                t_cols = st.columns(2)
+                smooth_display = t_cols[0].toggle(
+                    "Smooth MRI",
+                    value=True,
+                    key="viewer_smooth_display",
+                    help=(
+                        "Display-only bilinear smoothing; masks remain nearest-neighbor and "
+                        "native MRI resolution is unchanged."
+                    ),
+                )
+                show_contours = t_cols[1].toggle(
+                    "Thin contours",
+                    value=True,
+                    key="viewer_show_contours",
+                )
+                uncertainty_view = st.segmented_control(
+                    "Uncertainty view",
+                    options=["Heatmap over MRI", "Entropy only"],
+                    default="Heatmap over MRI",
+                    selection_mode="single",
+                    key="viewer_unc_view",
+                )
+                if uncertainty_view is None:
+                    uncertainty_view = "Heatmap over MRI"
+                uncertainty_cmap = st.segmented_control(
+                    "Uncertainty colormap",
+                    options=["inferno", "magma"],
+                    default="inferno",
+                    selection_mode="single",
+                    key="viewer_unc_cmap",
+                )
+                if uncertainty_cmap is None:
+                    uncertainty_cmap = "inferno"
+                uncertainty_opacity = st.slider(
+                    "Uncertainty overlay opacity",
+                    min_value=0.25,
+                    max_value=1.0,
+                    value=0.78,
+                    step=0.05,
+                    key="viewer_unc_opacity",
+                )
 
-    vol_img = viewer_arrays[f"{selected_case}__image"].astype(np.float32)
-    axis_idx = PLANE_CONFIG[plane]["axis"]
-    max_slice = int(vol_img.shape[axis_idx] - 1)
+        vol_img = viewer_arrays[f"{selected_case}__image"].astype(np.float32)
+        axis_idx = PLANE_CONFIG[plane]["axis"]
+        max_slice = int(vol_img.shape[axis_idx] - 1)
 
-    prev_ctx = st.session_state.get("_viewer_ctx")
-    cur_ctx = (selected_case, plane)
-    if prev_ctx != cur_ctx or "viewer_slice" not in st.session_state:
-        _sync_slice_default(viewer_df, selected_case, plane)
-        st.session_state["_viewer_ctx"] = cur_ctx
+        prev_ctx = st.session_state.get("_viewer_ctx")
+        cur_ctx = (selected_case, plane)
+        if prev_ctx != cur_ctx or "viewer_slice" not in st.session_state:
+            _sync_slice_default(viewer_df, selected_case, plane)
+            st.session_state["_viewer_ctx"] = cur_ctx
 
-    ctrl_bot = st.columns([2.0, 1.2])
-    with ctrl_bot[0]:
-        slice_label = (
-            f"Synchronized {plane.lower()} slice index (default from predicted foreground centroid)"
-        )
-        slice_idx = st.slider(
-            slice_label,
-            min_value=0,
-            max_value=max_slice,
-            value=int(np.clip(st.session_state["viewer_slice"], 0, max_slice)),
-            key="viewer_slice_slider",
-        )
-        st.session_state["viewer_slice"] = slice_idx
-    with ctrl_bot[1]:
-        overlay_opacity = st.slider(
-            "Mask overlay opacity",
-            min_value=0.0,
-            max_value=1.0,
-            value=0.55,
-            step=0.05,
-            key="viewer_opacity",
-        )
+        tb_row2 = st.columns([1.4, 1.1, 1.8], vertical_alignment="bottom")
+        with tb_row2[0]:
+            slice_idx = st.slider(
+                f"Synchronized {plane.lower()} slice",
+                min_value=0,
+                max_value=max_slice,
+                value=int(np.clip(st.session_state["viewer_slice"], 0, max_slice)),
+                key="viewer_slice_slider",
+            )
+            st.session_state["viewer_slice"] = slice_idx
+        with tb_row2[1]:
+            overlay_opacity = st.slider(
+                "Mask opacity",
+                min_value=0.0,
+                max_value=1.0,
+                value=0.45,
+                step=0.05,
+                key="viewer_opacity",
+            )
+        with tb_row2[2]:
+            layout_mode = st.segmented_control(
+                "Viewport layout",
+                options=["2x2 Grid", "Focus: Seg", "Focus: Unc", "Focus: Eval"],
+                default="2x2 Grid",
+                selection_mode="single",
+                key="viewer_layout_mode",
+            )
+            if layout_mode is None:
+                layout_mode = "2x2 Grid"
+
+        has_360 = "hippocampus_360" in viewer_ids
+        has_087 = "hippocampus_087" in viewer_ids
+        tb_row3 = st.columns([1.55, 2.75], vertical_alignment="bottom")
+        with tb_row3[0]:
+            eval_mode = st.segmented_control(
+                "4th viewport (eval-only)",
+                options=list(EVAL_VIEW_MODES),
+                default="Ref contours",
+                selection_mode="single",
+                key="viewer_eval_mode",
+            )
+            if eval_mode is None:
+                eval_mode = "Ref contours"
+        with tb_row3[1]:
+            if has_360 or has_087:
+                st.caption("Illustrative examples (deliberately selected, not random):")
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    if has_360:
+                        st.button(
+                            "Confident failure: hippocampus_360 (Dice 0.846, Rank #39)",
+                            key="jump_360",
+                            on_click=_jump_to_case,
+                            args=("hippocampus_360",),
+                        )
+                    if has_087:
+                        st.button(
+                            "High-Dice / high-unc: hippocampus_087 (Dice 0.923, Rank #4)",
+                            key="jump_087",
+                            on_click=_jump_to_case,
+                            args=("hippocampus_087",),
+                        )
 
     case_row = viewer_df.loc[viewer_df["case_id"] == selected_case].iloc[0]
     safeguard_text = "Triggered" if bool(case_row["is_empty_prediction"]) else "Not triggered"
+    spacing_arr = viewer_arrays[f"{selected_case}__spacing"]
+    roi_dims = " x ".join(str(d) for d in vol_img.shape)
     st.markdown(
-        f"**Case:** `{selected_case}` | "
-        f"**Review rank:** #{int(case_row['review_rank'])} of {len(df)} | "
-        f"**Case uncertainty:** {case_row['uncertainty_score']:.4f} | "
-        f"**Empty-mask safeguard:** {safeguard_text} | "
-        f"**Experimental Dice (eval-only):** {case_row['mean_dice']:.4f} "
-        f"(Ant {case_row['anterior_dice']:.3f}, Post {case_row['posterior_dice']:.3f})"
+        f"**Case:** `{selected_case}` | **Rank:** #{int(case_row['review_rank'])} of {len(df)} | "
+        f"**Uncertainty:** {case_row['uncertainty_score']:.4f} | "
+        f"**Safeguard:** {safeguard_text} | "
+        f"**Eval-only Dice:** {case_row['mean_dice']:.4f} "
+        f"(Ant {case_row['anterior_dice']:.3f}, Post {case_row['posterior_dice']:.3f}) | "
+        f"**ROI grid:** {roi_dims} ({float(spacing_arr[0]):.1f} mm iso)"
     )
 
     sl_img, sl_pred, sl_gt, sl_ent, aspect = extract_slice_bundle(
@@ -975,36 +1236,110 @@ def main() -> None:
         plane,
         slice_idx,
     )
-    fig_mri = render_mri_triptych(
-        sl_img=sl_img,
-        sl_pred=sl_pred,
-        sl_gt=sl_gt,
-        sl_ent=sl_ent,
-        aspect=aspect,
-        plane=plane,
-        slice_idx=slice_idx,
-        overlay_opacity=overlay_opacity,
-        eval_overlay=eval_overlay,
-        full_image_for_window=vol_img,
+    vmin, vmax = compute_display_window(
+        vol_img,
+        preset=window_preset,
+        custom_level=custom_level,
+        custom_width=custom_width,
     )
-    st.pyplot(
-        fig_mri,
-        width="stretch",
-        alt=(
-            f"Synchronized {plane.lower()} slice {slice_idx} for {selected_case} showing "
-            "grayscale MRI, predicted anterior and posterior hippocampus masks, "
-            "and fixed-scale normalized entropy."
-        ),
-    )
-    plt.close(fig_mri)
 
-    st.caption(
-        "Legend: Anterior hippocampus `#318579` (teal) | Posterior hippocampus `#C49A45` (amber) | "
-        "Uncertainty `inferno` fixed 0.0 to 1.0 | "
-        "Error overlay (eval-only): True Positive sage, False Positive slate blue, "
-        "False Negative terracotta. Predictive entropy measures predicted class distribution "
-        "uncertainty, not calibrated clinical failure probability."
-    )
+    eval_titles = {
+        "Ref contours": f"Eval-only: pred + ref contours ({plane} #{slice_idx})",
+        "FG error": f"Eval-only: foreground TP/FP/FN ({plane} #{slice_idx})",
+        "Class error": f"Eval-only: class match & swaps ({plane} #{slice_idx})",
+    }
+    viewport_specs = {
+        "mri": ("mri", f"Original MRI ({plane} #{slice_idx})"),
+        "seg": ("seg", f"Predicted segmentation ({plane} #{slice_idx})"),
+        "uncertainty": ("uncertainty", f"Predictive entropy 0 to 1 ({plane} #{slice_idx})"),
+        "eval": ("eval", eval_titles[eval_mode]),
+    }
+
+    if layout_mode == "2x2 Grid":
+        fig_size = compute_viewport_figsize(sl_img.shape, aspect, fig_width_in=5.2)
+        order = ("mri", "seg", "uncertainty", "eval")
+        with st.container(width=900):
+            with st.grid(2, min_column_width=360):
+                for key in order:
+                    v_kind, v_title = viewport_specs[key]
+                    fig_vp = render_single_viewport(
+                        sl_img=sl_img,
+                        sl_pred=sl_pred,
+                        sl_gt=sl_gt,
+                        sl_ent=sl_ent,
+                        aspect=aspect,
+                        plane=plane,
+                        vmin=vmin,
+                        vmax=vmax,
+                        viewport_kind=v_kind,
+                        title=v_title,
+                        overlay_opacity=overlay_opacity,
+                        show_contours=show_contours,
+                        smooth_display=smooth_display,
+                        eval_mode=eval_mode,
+                        uncertainty_view=uncertainty_view,
+                        uncertainty_cmap=uncertainty_cmap,
+                        uncertainty_opacity=uncertainty_opacity,
+                        figsize=fig_size,
+                    )
+                    st.pyplot(
+                        fig_vp,
+                        width="stretch",
+                        alt=f"{v_title} for {selected_case}.",
+                    )
+                    plt.close(fig_vp)
+            _render_swatch_legend(eval_mode=eval_mode, show_uncertainty=True)
+    else:
+        focus_map = {
+            "Focus: Seg": "seg",
+            "Focus: Unc": "uncertainty",
+            "Focus: Eval": "eval",
+        }
+        focus_key = focus_map[layout_mode]
+        v_kind, v_title = viewport_specs[focus_key]
+        fig_size = compute_viewport_figsize(sl_img.shape, aspect, fig_width_in=7.6)
+        fig_focus = render_single_viewport(
+            sl_img=sl_img,
+            sl_pred=sl_pred,
+            sl_gt=sl_gt,
+            sl_ent=sl_ent,
+            aspect=aspect,
+            plane=plane,
+            vmin=vmin,
+            vmax=vmax,
+            viewport_kind=v_kind,
+            title=v_title,
+            overlay_opacity=overlay_opacity,
+            show_contours=show_contours,
+            smooth_display=smooth_display,
+            eval_mode=eval_mode,
+            uncertainty_view=uncertainty_view,
+            uncertainty_cmap=uncertainty_cmap,
+            uncertainty_opacity=uncertainty_opacity,
+            figsize=fig_size,
+        )
+        st.pyplot(
+            fig_focus,
+            width="stretch",
+            alt=f"Focused {v_title} viewport for {selected_case}.",
+        )
+        plt.close(fig_focus)
+        _render_swatch_legend(eval_mode=eval_mode, show_uncertainty=True)
+
+    with st.expander("Viewer notes and anatomical conventions", icon=":material/menu_book:"):
+        st.markdown(
+            "- **Cropped hippocampus ROI:** MSD Task04 volumes are tight bounding-box crops "
+            "around left or right hippocampus (`1.0 mm` isotropic), not whole-brain MRI scans.\n"
+            "- **Display-only smoothing:** When bilinear smoothing is enabled, it affects only "
+            "the grayscale MRI visualization; all segmentation masks and error maps use "
+            "nearest-neighbor rendering and native MRI resolution is unchanged.\n"
+            "- **RAS+ orientation markers:** `L`/`R` (Left/Right), `P`/`A` (Posterior/Anterior), "
+            "`I`/`S` (Inferior/Superior) verified from NIfTI affines.\n"
+            "- **Predictive entropy:** Fixed `0.0` to `1.0` scale across all cases; measures "
+            "softmax class distribution ambiguity, not calibrated clinical failure probability.\n"
+            "- **Evaluation-only 4th viewport:** Reference masks are available only in this "
+            "offline research benchmark and are never used to compute operational review rankings."
+        )
 
     # ------------------------------------------------------------------
     # Section 3 - Review capacity simulator
@@ -1043,7 +1378,6 @@ def main() -> None:
         review_capacity_pct=float(capacity_pct),
         minutes_per_case=float(minutes_per_case),
     )
-    sim_20 = simulate_review_policy(df, review_capacity_pct=20.0)
 
     flagged_str = f"{sim_result['n_reviewed']} / {sim_result['n_total']}"
     with st.grid(4, min_column_width=190):
@@ -1077,11 +1411,11 @@ def main() -> None:
     cap20_pct = (sim_20["capture_rate"] or 0.0) * 100.0
     rnd20_pct = (sim_20["expected_random_capture_rate"] or 0.0) * 100.0
     st.caption(
-        f"Predefined 20% review budget: uncertainty ranking flags {sim_20['n_reviewed']} cases "
-        f"and captures {sim_20['low_quality_captured']} of {sim_20['low_quality_total']} "
-        f"low-quality outputs ({cap20_pct:.1f}%) vs {sim_20['expected_random_captured']:.2f} "
-        f"({rnd20_pct:.1f}%) expected under random selection. "
-        f"Hypothetical workload estimate at {minutes_per_case:.1f} min/case: "
+        f"Predefined 20% review budget: uncertainty ranking flags {sim_20['n_reviewed']} of "
+        f"{sim_20['n_total']} cases and captures {sim_20['low_quality_captured']} of "
+        f"{sim_20['low_quality_total']} low-quality outputs ({cap20_pct:.1f}%) vs "
+        f"{sim_20['expected_random_captured']:.2f} ({rnd20_pct:.1f}%) expected under random "
+        f"selection. Hypothetical workload estimate at {minutes_per_case:.1f} min/case: "
         f"{est_flag_min:.1f} min flagged vs {est_all_min:.1f} min for full manual review."
     )
 
@@ -1151,26 +1485,26 @@ def main() -> None:
 
     summary_rows = {
         "Mean / median foreground Dice": (
-            f"{mean_dice_val:.4f} / {med_dice_val:.4f} "
+            f"{mean_dice_val:.5f} / {med_dice_val:.5f} "
             f"(SD {sd_dice_val:.4f}, IQR {iqr_dice_val:.4f})"
         ),
         "Per-class Dice (Anterior / Posterior)": (
             f"{test_metrics['mean_anterior_dice']:.4f} / {test_metrics['mean_posterior_dice']:.4f}"
         ),
         "Valid HD95 (Anterior / Posterior / Mean)": (
-            f"{_fmt_opt(test_metrics['hd95_anterior_valid_mean_mm'], '.2f', ' mm')} "
+            f"{_fmt_opt(test_metrics['hd95_anterior_valid_mean_mm'], '.4f', ' mm')} "
             f"(undef: {test_metrics['hd95_anterior_undefined_count']}) | "
-            f"{_fmt_opt(test_metrics['hd95_posterior_valid_mean_mm'], '.2f', ' mm')} "
+            f"{_fmt_opt(test_metrics['hd95_posterior_valid_mean_mm'], '.4f', ' mm')} "
             f"(undef: {test_metrics['hd95_posterior_undefined_count']}) | "
-            f"{_fmt_opt(test_metrics['hd95_mean_valid_mm'], '.2f', ' mm')}"
+            f"{_fmt_opt(test_metrics['hd95_mean_valid_mm'], '.4f', ' mm')}"
         ),
         "Uncertainty-error Spearman correlation": (
-            f"rho = {_fmt_opt(fd_metrics['spearman_rho'], '.3f')} "
+            f"rho = {_fmt_opt(fd_metrics['spearman_rho'], '.4f')} "
             f"(p = {_fmt_opt(fd_metrics['spearman_p_value'], '.4f')})"
         ),
         "Failure detection AUROC / Average Precision": f"{auroc_str} / {ap_str}",
         "Empty-mask safeguard triggered": f"{test_metrics['empty_prediction_count']} cases",
-        "Inference latency (CPU per volume)": (f"Mean {mean_lat:.1f} ms (median {med_lat:.1f} ms)"),
+        "Inference latency (CPU per volume)": (f"Mean {mean_lat:.2f} ms (median {med_lat:.2f} ms)"),
     }
     st.table(
         summary_rows,
@@ -1203,26 +1537,34 @@ def main() -> None:
             )
 
     ds_license = summary.get("dataset_license", "CC-BY-SA 4.0")
-    grp_note = summary.get("grouping_note", "")
     with st.expander(
-        "Dataset, methodology, and responsible AI limitations", icon=":material/info:"
+        "Dataset, split integrity audit, and responsible AI limitations", icon=":material/info:"
     ):
         st.markdown(
             "- **Educational research prototype:** Not a medical device, not cleared by "
             "regulatory authorities (FDA/CE), and not intended for diagnosis, triage, "
             "or clinical decision-making.\n"
-            f"- **Public dataset and grouping:** MSD Task04 Hippocampus ({ds_license}), "
-            f"260 labeled cropped T1-weighted ROI volumes. {grp_note}\n"
-            "- **Small test set and generalization:** Internal frozen test split has "
-            f"{test_metrics['n_cases']} volumes from a single public benchmark; no external "
-            "hospital or prospective clinical validation was performed.\n"
+            f"- **Dataset version and split counts:** MSD Task04 Hippocampus "
+            f"(`release 1.0 04/05/2018`, {ds_license}), `390` volumes (`260` labeled "
+            "`imagesTr` + `130` unlabeled `imagesTs`, omitting IDs `31, 32, 85, 86` "
+            "relative to `1..394`). Internal splits: "
+            f"{split_counts.get('train', 182)} train / {split_counts.get('val', 39)} val / "
+            f"{split_counts.get('test', 39)} frozen test.\n"
+            "- **Confirmed vs suspected participant overlap:** Filenames and NIfTI headers "
+            "contain no confirmed subject IDs. However, statistical inspection of "
+            "consecutive odd-even IDs `(2k-1, 2k)` reveals `100%` matching voxel dtype and "
+            "`r = 0.9996` mean/std intensity correlation across all `195` pairs, strongly "
+            "indicating paired left/right crops from the `195` source participants. Under "
+            "this unconfirmed pairing rule, our random volume-level split has `12` suspected "
+            "train-test, `8` val-test, and `17` train-val cross-split pairs (including "
+            "`hippocampus_360` <-> `359` and `hippocampus_087` <-> `088`). Independent "
+            "subject-level evaluation cannot be claimed without grouped re-evaluation.\n"
             "- **Experimental low-quality criterion:** Defined on validation data "
-            f"(lower quartile Q1 Dice = {dice_cutoff:.4f}) prior to test evaluation, "
+            f"(lower quartile Q1 Dice = {dice_cutoff:.5f}) prior to test evaluation, "
             "not as a clinical acceptance threshold.\n"
             "- **Uncalibrated uncertainty:** Normalized predictive entropy captures softmax "
             "class distribution ambiguity only; it is not calibrated probability of error and "
-            "models can produce confident segmentation failures. Case-level aggregation uses "
-            "dilated predicted foreground only."
+            "models can produce confident segmentation failures."
         )
 
 

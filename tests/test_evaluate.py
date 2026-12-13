@@ -6,11 +6,22 @@ import json
 import math
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
 
-from dashboard import load_dashboard_artifacts, resolve_artifact_config
+from dashboard import (
+    RGB_AMBER,
+    RGB_SAGE,
+    RGB_SLATE,
+    RGB_TERRACOTTA,
+    compute_display_window,
+    compute_error_overlay,
+    load_dashboard_artifacts,
+    render_single_viewport,
+    resolve_artifact_config,
+)
 from evaluate import (
     compute_dice_per_class,
     compute_failure_detection_metrics,
@@ -281,3 +292,99 @@ def test_standalone_public_demo_startup_without_artifacts_or_data(tmp_path: Path
     assert len(df) == 2
     assert "hippocampus_001__image" in arrays
     assert history is None
+
+
+def test_display_window_and_error_overlay_class_swaps() -> None:
+    vol = np.linspace(-2.0, 6.0, 64, dtype=np.float32).reshape(4, 4, 4)
+    vmin_auto, vmax_auto = compute_display_window(vol, preset="Auto (1-99.5%)")
+    vmin_high, vmax_high = compute_display_window(vol, preset="High contrast (5-95%)")
+    assert vmax_auto > vmin_auto
+    assert (vmax_high - vmin_high) < (vmax_auto - vmin_auto)
+
+    vmin_c, vmax_c = compute_display_window(
+        vol, preset="Custom", custom_level=1.0, custom_width=4.0
+    )
+    assert (vmin_c, vmax_c) == pytest.approx((-1.0, 3.0))
+
+    # Build 2x2 slice covering exact match, Anterior/Posterior swap, FP, and FN
+    pred = np.array([[1, 2], [1, 0]], dtype=np.uint8)
+    gt = np.array([[1, 1], [0, 2]], dtype=np.uint8)
+
+    fg_rgba = compute_error_overlay(pred, gt, mode="FG error", opacity=0.5)
+    # In FG error, pred=2 vs gt=1 is still foreground TP (Sage)
+    assert np.allclose(fg_rgba[0, 1, :3], RGB_SAGE)
+    assert np.allclose(fg_rgba[1, 0, :3], RGB_SLATE)
+    assert np.allclose(fg_rgba[1, 1, :3], RGB_TERRACOTTA)
+
+    cls_rgba = compute_error_overlay(pred, gt, mode="Class error", opacity=0.5)
+    # In Class error, pred=2 vs gt=1 is flagged as Anterior/Posterior swap (Amber)
+    assert np.allclose(cls_rgba[0, 0, :3], RGB_SAGE)
+    assert np.allclose(cls_rgba[0, 1, :3], RGB_AMBER)
+    assert np.allclose(cls_rgba[1, 0, :3], RGB_SLATE)
+    assert np.allclose(cls_rgba[1, 1, :3], RGB_TERRACOTTA)
+
+
+def test_render_single_viewport_all_modes_preserves_inputs() -> None:
+    sl_img = np.linspace(-1.0, 2.0, 24, dtype=np.float32).reshape(6, 4)
+    sl_pred = np.zeros((6, 4), dtype=np.uint8)
+    sl_pred[2:4, 1:3] = 1
+    sl_gt = sl_pred.copy()
+    sl_ent = np.full((6, 4), 0.25, dtype=np.float32)
+
+    img_before = sl_img.copy()
+    ent_before = sl_ent.copy()
+
+    for kind in ("mri", "seg", "uncertainty", "eval"):
+        fig = render_single_viewport(
+            sl_img=sl_img,
+            sl_pred=sl_pred,
+            sl_gt=sl_gt,
+            sl_ent=sl_ent,
+            aspect=1.0,
+            plane="Sagittal",
+            vmin=-1.0,
+            vmax=2.0,
+            viewport_kind=kind,
+            title=f"Test {kind}",
+            smooth_display=(kind == "mri"),
+            eval_mode="Class error",
+            uncertainty_view="Heatmap over MRI",
+        )
+        assert fig is not None
+        plt.close(fig)
+
+    fig_ent_only = render_single_viewport(
+        sl_img=sl_img,
+        sl_pred=sl_pred,
+        sl_gt=sl_gt,
+        sl_ent=sl_ent,
+        aspect=1.0,
+        plane="Axial",
+        vmin=-1.0,
+        vmax=2.0,
+        viewport_kind="uncertainty",
+        title="Entropy only",
+        uncertainty_view="Entropy only",
+        uncertainty_cmap="magma",
+    )
+    assert fig_ent_only is not None
+    plt.close(fig_ent_only)
+
+    assert np.array_equal(sl_img, img_before)
+    assert np.array_equal(sl_ent, ent_before)
+
+
+def test_real_demo_bundle_benchmark_integrity() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    cfg = resolve_artifact_config(base_dir=repo_root, mode="demo")
+    summary, df, arrays, _ = load_dashboard_artifacts(cfg["data_dir"])
+
+    assert summary["test_metrics"]["mean_foreground_dice"] == pytest.approx(0.88031)
+    assert summary["test_metrics"]["hd95_mean_valid_mm"] == pytest.approx(1.3046)
+    assert summary["failure_detection"]["spearman_rho"] == pytest.approx(0.0121457, abs=1e-5)
+    assert summary["failure_detection"]["auroc"] == pytest.approx(0.364706, abs=1e-4)
+    assert len(df) == 39
+
+    for cid in ("hippocampus_360", "hippocampus_087"):
+        assert f"{cid}__image" in arrays
+        assert f"{cid}__entropy" in arrays

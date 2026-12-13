@@ -27,5 +27,6 @@
 
 ## Visual and Public Demo Contract
 - Brand palette: Signature Burgundy `#4F171A`, Deep Wine `#361213`, Warm Ivory `#ECE8E7`, Soft Stone `#D5D2CF`, Warm Taupe `#A9A19C`, Dark Espresso `#1C0908`, Canvas `#FAF9F7`.
-- Medical viewer: grayscale MRI (never Burgundy-tinted), Anterior `#318579`, Posterior `#C49A45`, fixed uncertainty scale `0.0` to `1.0` (`inferno`).
+- Medical workstation: 2x2 synchronized viewports on dark charcoal `#16171A`, grayscale MRI (never Burgundy-tinted), Anterior Teal `#318579`, Posterior Amber `#E6B450`, fixed uncertainty scale `0.0` to `1.0` (`inferno` or `magma`). Display-only bilinear MRI smoothing must never alter source data or categorical masks (always nearest-neighbor).
 - Public demo mode (`demo_data/`) must start cleanly without `data/`, `artifacts/`, or GPU, and without displaying missing-file warnings.
+- Dataset split disclosure: MSD Task04 `release 1.0 04/05/2018` (`390` volumes) lacks confirmed subject IDs; consecutive odd-even `(2k-1, 2k)` pairing is strongly suspected (`r=0.9996`), so do not claim independent patient-level evaluation without grouped re-evaluation.
