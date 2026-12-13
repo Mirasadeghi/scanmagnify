@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from matplotlib.colorbar import ColorbarBase
+from matplotlib.colors import Normalize
 
 from evaluate import (
     compute_review_capture_curve,
@@ -88,6 +91,10 @@ PLANE_CONFIG: dict[str, dict[str, Any]] = {
     },
 }
 
+DEFAULT_ZOOM_PCT = 70
+MIN_ZOOM_PCT = 40
+MAX_ZOOM_PCT = 150
+VIEWPORT_DPI = 144
 WINDOW_PRESETS = ("Auto (1-99.5%)", "Soft (0.5-99.9%)", "High contrast (5-95%)", "Custom")
 EVAL_VIEW_MODES = ("Ref contours", "FG error", "Class error")
 
@@ -346,15 +353,47 @@ def extract_slice_bundle(
     return sl_img, sl_pred, sl_gt, sl_ent, aspect
 
 
+def compute_viewport_dimensions(
+    slice_shape: tuple[int, int],
+    aspect: float,
+    zoom_pct: int = DEFAULT_ZOOM_PCT,
+    is_focused: bool = False,
+) -> tuple[int, int, int, int]:
+    """Compute identical viewport (vp_w, vp_h) and centered image (img_w, img_h) in CSS pixels.
+
+    Scales display magnification uniformly across all four viewports without altering native data.
+    """
+    rows, cols = slice_shape
+    scale = float(np.clip(zoom_pct, MIN_ZOOM_PCT, MAX_ZOOM_PCT)) / 100.0
+    base_w = 560 if is_focused else 420
+    base_max_img_h = 400 if is_focused else 300
+
+    vp_w = max(160, int(round(base_w * scale)))
+    max_img_w = max(120, vp_w - 14)
+    max_img_h = max(100, int(round(base_max_img_h * scale)))
+
+    phys_ratio = max((rows * aspect) / max(cols, 1), 0.1)
+    img_w = max_img_w
+    img_h = int(round(img_w * phys_ratio))
+    if img_h > max_img_h:
+        img_h = max_img_h
+        img_w = max(80, int(round(img_h / phys_ratio)))
+
+    title_bar_px = 28
+    bottom_pad_px = 8
+    vp_h = img_h + title_bar_px + bottom_pad_px
+    return vp_w, vp_h, img_w, img_h
+
+
 def compute_viewport_figsize(
     slice_shape: tuple[int, int],
     aspect: float,
     fig_width_in: float = 5.4,
 ) -> tuple[float, float]:
-    """Size figure proportionally to slice aspect ratio to eliminate empty dark borders."""
+    """Return proportional figure size in inches for standalone calls."""
     rows, cols = slice_shape
     phys_ratio = (rows * aspect) / max(cols, 1)
-    fig_height = float(np.clip(fig_width_in * 0.88 * phys_ratio + 0.45, 3.1, 4.4))
+    fig_height = float(np.clip(fig_width_in * 0.88 * phys_ratio + 0.45, 2.5, 4.4))
     return fig_width_in, fig_height
 
 
@@ -376,7 +415,8 @@ def render_single_viewport(
     uncertainty_view: str = "Heatmap over MRI",
     uncertainty_cmap: str = "inferno",
     uncertainty_opacity: float = 0.78,
-    figsize: tuple[float, float] = (5.4, 3.8),
+    figsize: tuple[float, float] | None = None,
+    viewport_px: tuple[int, int, int, int] | None = None,
 ) -> plt.Figure:
     """Render one synchronized workstation viewport on a dark charcoal canvas."""
     if viewport_kind not in {"mri", "seg", "uncertainty", "eval"}:
@@ -385,11 +425,39 @@ def render_single_viewport(
     xl, xr, yb, yt = PLANE_CONFIG[plane]["labels"]
     img_interp = "bilinear" if smooth_display else "nearest"
 
-    fig, ax = plt.subplots(figsize=figsize, facecolor=VIEWPORT_BG, dpi=150)
+    if viewport_px is not None:
+        vp_w, vp_h, img_w, img_h = viewport_px
+        fig_size = (vp_w / 72.0, vp_h / 72.0)
+        fig = plt.figure(figsize=fig_size, facecolor=VIEWPORT_BG, dpi=VIEWPORT_DPI)
+        ax_w = img_w / vp_w
+        ax_h = img_h / vp_h
+        ax_left = (1.0 - ax_w) / 2.0
+        ax_bottom = 8.0 / vp_h
+        ax = fig.add_axes([ax_left, ax_bottom, ax_w, ax_h])
+        fig.text(
+            0.5,
+            1.0 - (14.0 / vp_h),
+            title,
+            ha="center",
+            va="center",
+            color=BRAND_WARM_IVORY,
+            fontsize=9.5,
+            fontweight="bold",
+        )
+    else:
+        fig_size = (
+            figsize if figsize is not None else compute_viewport_figsize(sl_img.shape, aspect)
+        )
+        fig, ax = plt.subplots(figsize=fig_size, facecolor=VIEWPORT_BG, dpi=VIEWPORT_DPI)
+        ax.set_title(title, color=BRAND_WARM_IVORY, fontsize=10.0, fontweight="bold", pad=6)
+
+    fig.patch.set_edgecolor(VIEWPORT_BORDER)
+    fig.patch.set_linewidth(1.5)
     ax.set_facecolor(VIEWPORT_BG)
+    ax.set_anchor("C")
 
     if viewport_kind == "uncertainty" and uncertainty_view == "Entropy only":
-        ent_im = ax.imshow(
+        ax.imshow(
             sl_ent,
             cmap=uncertainty_cmap,
             origin="lower",
@@ -398,10 +466,6 @@ def render_single_viewport(
             vmax=1.0,
             interpolation="nearest",
         )
-        cbar = fig.colorbar(ent_im, ax=ax, fraction=0.046, pad=0.03)
-        cbar.set_ticks([0.0, 0.25, 0.5, 0.75, 1.0])
-        cbar.ax.tick_params(colors=BRAND_WARM_IVORY, labelsize=8.5)
-        cbar.outline.set_edgecolor("#444750")
     else:
         ax.imshow(
             sl_img,
@@ -437,9 +501,9 @@ def render_single_viewport(
                     )
 
         elif viewport_kind == "uncertainty":
-            # Keep background near-zero entropy transparent so anatomy remains visible underneath.
+            # Keep near-zero background entropy transparent so grayscale MRI stays legible.
             alpha_map = np.where(sl_ent >= 0.02, float(uncertainty_opacity), 0.0).astype(np.float32)
-            ent_im = ax.imshow(
+            ax.imshow(
                 sl_ent,
                 cmap=uncertainty_cmap,
                 origin="lower",
@@ -449,10 +513,6 @@ def render_single_viewport(
                 alpha=alpha_map,
                 interpolation="nearest",
             )
-            cbar = fig.colorbar(ent_im, ax=ax, fraction=0.046, pad=0.03)
-            cbar.set_ticks([0.0, 0.25, 0.5, 0.75, 1.0])
-            cbar.ax.tick_params(colors=BRAND_WARM_IVORY, labelsize=8.5)
-            cbar.outline.set_edgecolor("#444750")
 
         elif viewport_kind == "eval":
             if eval_mode == "Ref contours":
@@ -485,13 +545,12 @@ def render_single_viewport(
                 )
                 ax.imshow(err_rgba, origin="lower", aspect=aspect, interpolation="nearest")
 
-    ax.set_title(title, color=BRAND_WARM_IVORY, fontsize=10.5, fontweight="bold", pad=7)
     ax.set_xticks([])
     ax.set_yticks([])
     for spine in ax.spines.values():
         spine.set_edgecolor(VIEWPORT_BORDER)
 
-    orient_box = {"facecolor": "#111215", "alpha": 0.78, "edgecolor": "none", "pad": 1.6}
+    orient_box = {"facecolor": "#111215", "alpha": 0.78, "edgecolor": "none", "pad": 1.4}
     for pos, label, va, ha in (
         ((0.025, 0.5), xl, "center", "left"),
         ((0.975, 0.5), xr, "center", "right"),
@@ -504,16 +563,104 @@ def render_single_viewport(
             label,
             transform=ax.transAxes,
             color=BRAND_WARM_IVORY,
-            fontsize=8.5,
+            fontsize=8.0,
             fontweight="bold",
             va=va,
             ha=ha,
             bbox=orient_box,
         )
 
-    right_margin = 0.89 if viewport_kind == "uncertainty" else 0.985
-    fig.subplots_adjust(left=0.015, right=right_margin, top=0.90, bottom=0.025)
+    if viewport_px is None:
+        fig.subplots_adjust(left=0.02, right=0.98, top=0.88, bottom=0.03)
     return fig
+
+
+def render_viewport_png(
+    *,
+    sl_img: np.ndarray,
+    sl_pred: np.ndarray,
+    sl_gt: np.ndarray,
+    sl_ent: np.ndarray,
+    aspect: float,
+    plane: str,
+    vmin: float,
+    vmax: float,
+    viewport_kind: str,
+    title: str,
+    viewport_px: tuple[int, int, int, int],
+    overlay_opacity: float = 0.45,
+    show_contours: bool = True,
+    smooth_display: bool = True,
+    eval_mode: str = "Ref contours",
+    uncertainty_view: str = "Heatmap over MRI",
+    uncertainty_cmap: str = "inferno",
+    uncertainty_opacity: float = 0.78,
+) -> bytes:
+    """Render viewport to exact-pixel PNG bytes for crisp 2:1 Retina display."""
+    fig = render_single_viewport(
+        sl_img=sl_img,
+        sl_pred=sl_pred,
+        sl_gt=sl_gt,
+        sl_ent=sl_ent,
+        aspect=aspect,
+        plane=plane,
+        vmin=vmin,
+        vmax=vmax,
+        viewport_kind=viewport_kind,
+        title=title,
+        overlay_opacity=overlay_opacity,
+        show_contours=show_contours,
+        smooth_display=smooth_display,
+        eval_mode=eval_mode,
+        uncertainty_view=uncertainty_view,
+        uncertainty_cmap=uncertainty_cmap,
+        uncertainty_opacity=uncertainty_opacity,
+        viewport_px=viewport_px,
+    )
+    buf = io.BytesIO()
+    fig.savefig(
+        buf, format="png", dpi=VIEWPORT_DPI, facecolor=VIEWPORT_BG, edgecolor=VIEWPORT_BORDER
+    )
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def render_entropy_colorbar_png(cmap_name: str = "inferno", width_px: int = 600) -> bytes:
+    """Render a shared horizontal fixed 0.0-1.0 entropy colorbar matching dark viewports."""
+    bar_w = max(320, int(width_px))
+    bar_h = 46
+    fig = plt.figure(figsize=(bar_w / 72.0, bar_h / 72.0), facecolor=VIEWPORT_BG, dpi=VIEWPORT_DPI)
+    fig.patch.set_edgecolor(VIEWPORT_BORDER)
+    fig.patch.set_linewidth(1.5)
+
+    cax = fig.add_axes([0.06, 0.54, 0.88, 0.22])
+    cb = ColorbarBase(
+        cax,
+        cmap=plt.get_cmap(cmap_name),
+        norm=Normalize(vmin=0.0, vmax=1.0),
+        orientation="horizontal",
+    )
+    cb.set_ticks([0.0, 0.25, 0.50, 0.75, 1.0])
+    cb.set_ticklabels(["0.00", "0.25", "0.50", "0.75", "1.00"])
+    cb.ax.tick_params(colors=BRAND_WARM_IVORY, labelsize=7.5, length=3, pad=2)
+    cb.outline.set_edgecolor("#444750")
+    fig.text(
+        0.5,
+        0.87,
+        "Normalized predictive entropy (fixed scale: 0.00 to 1.00)",
+        ha="center",
+        va="center",
+        color=BRAND_WARM_IVORY,
+        fontsize=8.0,
+        fontweight="bold",
+    )
+
+    buf = io.BytesIO()
+    fig.savefig(
+        buf, format="png", dpi=VIEWPORT_DPI, facecolor=VIEWPORT_BG, edgecolor=VIEWPORT_BORDER
+    )
+    plt.close(fig)
+    return buf.getvalue()
 
 
 def _render_swatch_legend(eval_mode: str, show_uncertainty: bool = True) -> None:
@@ -965,6 +1112,11 @@ def _jump_to_case(case_id: str) -> None:
     st.session_state["_viewer_ctx"] = None
 
 
+def _reset_zoom() -> None:
+    """Reset synchronized workstation display magnification to default 70%."""
+    st.session_state["viewer_zoom_pct"] = DEFAULT_ZOOM_PCT
+
+
 def main() -> None:
     st.set_page_config(
         page_title="ScanMagnify - Medical Imaging Quality Intelligence",
@@ -991,6 +1143,8 @@ def main() -> None:
 
     if "review_capacity_pct" not in st.session_state:
         st.session_state["review_capacity_pct"] = 20
+    if "viewer_zoom_pct" not in st.session_state:
+        st.session_state["viewer_zoom_pct"] = DEFAULT_ZOOM_PCT
 
     sim_active = simulate_review_policy(df, float(st.session_state["review_capacity_pct"]))
     sim_20 = simulate_review_policy(df, review_capacity_pct=20.0)
@@ -1072,7 +1226,7 @@ def main() -> None:
     }
 
     with st.container(border=True):
-        tb_row1 = st.columns([2.4, 1.2, 0.7], vertical_alignment="bottom")
+        tb_row1 = st.columns([2.35, 1.2, 0.75], vertical_alignment="bottom")
         with tb_row1[0]:
             selected_case = st.selectbox(
                 "Benchmark case (ordered by review rank)",
@@ -1108,18 +1262,18 @@ def main() -> None:
                     custom_width = w_cols[1].slider(
                         "Width (z-score)", 0.5, 10.0, 4.0, 0.25, key="viewer_wl_width"
                     )
-                t_cols = st.columns(2)
-                smooth_display = t_cols[0].toggle(
-                    "Smooth MRI",
-                    value=True,
-                    key="viewer_smooth_display",
-                    help=(
-                        "Display-only bilinear smoothing; masks remain nearest-neighbor and "
-                        "native MRI resolution is unchanged."
-                    ),
+                mri_render_mode = st.segmented_control(
+                    "MRI rendering (display only)",
+                    options=["Bilinear (display)", "Native pixels"],
+                    default="Bilinear (display)",
+                    selection_mode="single",
+                    key="viewer_mri_render_mode",
                 )
-                show_contours = t_cols[1].toggle(
-                    "Thin contours",
+                if mri_render_mode is None:
+                    mri_render_mode = "Bilinear (display)"
+                smooth_display = mri_render_mode == "Bilinear (display)"
+                show_contours = st.toggle(
+                    "Thin segmentation contours",
                     value=True,
                     key="viewer_show_contours",
                 )
@@ -1160,7 +1314,7 @@ def main() -> None:
             _sync_slice_default(viewer_df, selected_case, plane)
             st.session_state["_viewer_ctx"] = cur_ctx
 
-        tb_row2 = st.columns([1.4, 1.1, 1.8], vertical_alignment="bottom")
+        tb_row2 = st.columns([1.3, 1.15, 0.7, 1.05], vertical_alignment="bottom")
         with tb_row2[0]:
             slice_idx = st.slider(
                 f"Synchronized {plane.lower()} slice",
@@ -1171,6 +1325,23 @@ def main() -> None:
             )
             st.session_state["viewer_slice"] = slice_idx
         with tb_row2[1]:
+            zoom_pct = st.slider(
+                "Zoom (%)",
+                min_value=MIN_ZOOM_PCT,
+                max_value=MAX_ZOOM_PCT,
+                step=5,
+                key="viewer_zoom_pct",
+                help="Synchronized display magnification across all viewports (40% to 150%).",
+            )
+        with tb_row2[2]:
+            st.button(
+                "Reset zoom",
+                icon=":material/zoom_out_map:",
+                on_click=_reset_zoom,
+                width="stretch",
+                help="Reset display magnification to 70%.",
+            )
+        with tb_row2[3]:
             overlay_opacity = st.slider(
                 "Mask opacity",
                 min_value=0.0,
@@ -1179,7 +1350,14 @@ def main() -> None:
                 step=0.05,
                 key="viewer_opacity",
             )
-        with tb_row2[2]:
+
+        illustrative_items = [
+            item
+            for item in summary.get("illustrative_cases", [])
+            if item.get("case_id") in viewer_ids
+        ]
+        tb_row3 = st.columns([1.85, 1.55], vertical_alignment="bottom")
+        with tb_row3[0]:
             layout_mode = st.segmented_control(
                 "Viewport layout",
                 options=["2x2 Grid", "Focus: Seg", "Focus: Unc", "Focus: Eval"],
@@ -1189,14 +1367,7 @@ def main() -> None:
             )
             if layout_mode is None:
                 layout_mode = "2x2 Grid"
-
-        illustrative_items = [
-            item
-            for item in summary.get("illustrative_cases", [])
-            if item.get("case_id") in viewer_ids
-        ]
-        tb_row3 = st.columns([1.55, 2.75], vertical_alignment="bottom")
-        with tb_row3[0]:
+        with tb_row3[1]:
             eval_mode = st.segmented_control(
                 "4th viewport (eval-only)",
                 options=list(EVAL_VIEW_MODES),
@@ -1206,18 +1377,18 @@ def main() -> None:
             )
             if eval_mode is None:
                 eval_mode = "Ref contours"
-        with tb_row3[1]:
-            if illustrative_items:
-                st.caption("Illustrative examples (deliberately selected, not random):")
-                with st.container(horizontal=True, vertical_alignment="center"):
-                    for item in illustrative_items:
-                        cid = str(item["case_id"])
-                        st.button(
-                            str(item["button_label"]),
-                            key=f"jump_{item['role']}_{cid}",
-                            on_click=_jump_to_case,
-                            args=(cid,),
-                        )
+
+        if illustrative_items:
+            st.caption("Illustrative examples (deliberately selected, not random):")
+            with st.container(horizontal=True, vertical_alignment="center"):
+                for item in illustrative_items:
+                    cid = str(item["case_id"])
+                    st.button(
+                        str(item["button_label"]),
+                        key=f"jump_{item['role']}_{cid}",
+                        on_click=_jump_to_case,
+                        args=(cid,),
+                    )
 
     case_row = viewer_df.loc[viewer_df["case_id"] == selected_case].iloc[0]
     safeguard_text = "Triggered" if bool(case_row["is_empty_prediction"]) else "Not triggered"
@@ -1229,7 +1400,8 @@ def main() -> None:
         f"**Safeguard:** {safeguard_text} | "
         f"**Eval-only Dice:** {case_row['mean_dice']:.4f} "
         f"(Ant {case_row['anterior_dice']:.3f}, Post {case_row['posterior_dice']:.3f}) | "
-        f"**ROI grid:** {roi_dims} ({float(spacing_arr[0]):.1f} mm iso)"
+        f"**ROI:** {roi_dims} ({float(spacing_arr[0]):.1f} mm iso) | "
+        f"**Display:** {plane} #{slice_idx}, Zoom {zoom_pct}%"
     )
 
     sl_img, sl_pred, sl_gt, sl_ent, aspect = extract_slice_bundle(
@@ -1246,51 +1418,66 @@ def main() -> None:
     )
 
     eval_titles = {
-        "Ref contours": f"Eval-only: pred + ref contours ({plane} #{slice_idx})",
-        "FG error": f"Eval-only: foreground TP/FP/FN ({plane} #{slice_idx})",
-        "Class error": f"Eval-only: class match & swaps ({plane} #{slice_idx})",
+        "Ref contours": "Eval-only: ref contours",
+        "FG error": "Eval-only: FG error",
+        "Class error": "Eval-only: class error",
     }
     viewport_specs = {
-        "mri": ("mri", f"Original MRI ({plane} #{slice_idx})"),
-        "seg": ("seg", f"Predicted segmentation ({plane} #{slice_idx})"),
-        "uncertainty": ("uncertainty", f"Predictive entropy 0 to 1 ({plane} #{slice_idx})"),
+        "mri": ("mri", "Original MRI"),
+        "seg": ("seg", "Predicted segmentation"),
+        "uncertainty": ("uncertainty", "Predictive entropy"),
         "eval": ("eval", eval_titles[eval_mode]),
     }
 
     if layout_mode == "2x2 Grid":
-        fig_size = compute_viewport_figsize(sl_img.shape, aspect, fig_width_in=5.2)
+        vp_dims = compute_viewport_dimensions(
+            sl_img.shape,
+            aspect,
+            zoom_pct=int(zoom_pct),
+            is_focused=False,
+        )
+        vp_w = vp_dims[0]
+        grid_w = min(1280, (2 * vp_w) + 20)
         order = ("mri", "seg", "uncertainty", "eval")
-        with st.container(width=900):
-            with st.grid(2, min_column_width=360):
-                for key in order:
-                    v_kind, v_title = viewport_specs[key]
-                    fig_vp = render_single_viewport(
-                        sl_img=sl_img,
-                        sl_pred=sl_pred,
-                        sl_gt=sl_gt,
-                        sl_ent=sl_ent,
-                        aspect=aspect,
-                        plane=plane,
-                        vmin=vmin,
-                        vmax=vmax,
-                        viewport_kind=v_kind,
-                        title=v_title,
-                        overlay_opacity=overlay_opacity,
-                        show_contours=show_contours,
-                        smooth_display=smooth_display,
-                        eval_mode=eval_mode,
-                        uncertainty_view=uncertainty_view,
-                        uncertainty_cmap=uncertainty_cmap,
-                        uncertainty_opacity=uncertainty_opacity,
-                        figsize=fig_size,
+        with st.container(horizontal_alignment="center"):
+            with st.container(width=grid_w):
+                with st.grid(2, min_column_width=min(vp_w, 300), gap="small"):
+                    for key in order:
+                        v_kind, v_title = viewport_specs[key]
+                        png_bytes = render_viewport_png(
+                            sl_img=sl_img,
+                            sl_pred=sl_pred,
+                            sl_gt=sl_gt,
+                            sl_ent=sl_ent,
+                            aspect=aspect,
+                            plane=plane,
+                            vmin=vmin,
+                            vmax=vmax,
+                            viewport_kind=v_kind,
+                            title=v_title,
+                            viewport_px=vp_dims,
+                            overlay_opacity=overlay_opacity,
+                            show_contours=show_contours,
+                            smooth_display=smooth_display,
+                            eval_mode=eval_mode,
+                            uncertainty_view=uncertainty_view,
+                            uncertainty_cmap=uncertainty_cmap,
+                            uncertainty_opacity=uncertainty_opacity,
+                        )
+                        st.image(
+                            png_bytes,
+                            width=vp_w,
+                            alt=f"{v_title} ({plane} #{slice_idx}) for {selected_case}.",
+                        )
+                cbar_w = min(grid_w, 600)
+                cbar_png = render_entropy_colorbar_png(cmap_name=uncertainty_cmap, width_px=cbar_w)
+                with st.container(horizontal_alignment="center"):
+                    st.image(
+                        cbar_png,
+                        width=cbar_w,
+                        alt="Normalized predictive entropy colorbar fixed from 0.00 to 1.00.",
                     )
-                    st.pyplot(
-                        fig_vp,
-                        width="stretch",
-                        alt=f"{v_title} for {selected_case}.",
-                    )
-                    plt.close(fig_vp)
-            _render_swatch_legend(eval_mode=eval_mode, show_uncertainty=True)
+                _render_swatch_legend(eval_mode=eval_mode, show_uncertainty=True)
     else:
         focus_map = {
             "Focus: Seg": "seg",
@@ -1299,8 +1486,14 @@ def main() -> None:
         }
         focus_key = focus_map[layout_mode]
         v_kind, v_title = viewport_specs[focus_key]
-        fig_size = compute_viewport_figsize(sl_img.shape, aspect, fig_width_in=7.6)
-        fig_focus = render_single_viewport(
+        vp_dims = compute_viewport_dimensions(
+            sl_img.shape,
+            aspect,
+            zoom_pct=int(zoom_pct),
+            is_focused=True,
+        )
+        vp_w = vp_dims[0]
+        png_bytes = render_viewport_png(
             sl_img=sl_img,
             sl_pred=sl_pred,
             sl_gt=sl_gt,
@@ -1311,6 +1504,7 @@ def main() -> None:
             vmax=vmax,
             viewport_kind=v_kind,
             title=v_title,
+            viewport_px=vp_dims,
             overlay_opacity=overlay_opacity,
             show_contours=show_contours,
             smooth_display=smooth_display,
@@ -1318,26 +1512,39 @@ def main() -> None:
             uncertainty_view=uncertainty_view,
             uncertainty_cmap=uncertainty_cmap,
             uncertainty_opacity=uncertainty_opacity,
-            figsize=fig_size,
         )
-        st.pyplot(
-            fig_focus,
-            width="stretch",
-            alt=f"Focused {v_title} viewport for {selected_case}.",
-        )
-        plt.close(fig_focus)
-        _render_swatch_legend(eval_mode=eval_mode, show_uncertainty=True)
+        with st.container(horizontal_alignment="center"):
+            st.image(
+                png_bytes,
+                width=vp_w,
+                alt=f"Focused {v_title} ({plane} #{slice_idx}) for {selected_case}.",
+            )
+            if focus_key == "uncertainty":
+                cbar_w = min(vp_w, 560)
+                cbar_png = render_entropy_colorbar_png(cmap_name=uncertainty_cmap, width_px=cbar_w)
+                st.image(
+                    cbar_png,
+                    width=cbar_w,
+                    alt="Normalized predictive entropy colorbar fixed from 0.00 to 1.00.",
+                )
+            with st.container(width=max(vp_w, 560)):
+                _render_swatch_legend(
+                    eval_mode=eval_mode, show_uncertainty=(focus_key == "uncertainty")
+                )
 
     with st.expander("Viewer notes and anatomical conventions", icon=":material/menu_book:"):
         st.markdown(
             "- **Cropped hippocampus ROI:** MSD Task04 volumes are tight bounding-box crops "
             "around left or right hippocampus (`1.0 mm` isotropic), not whole-brain MRI scans.\n"
-            "- **Display-only smoothing:** When bilinear smoothing is enabled, it affects only "
-            "the grayscale MRI visualization; all segmentation masks and error maps use "
-            "nearest-neighbor rendering and native MRI resolution is unchanged.\n"
+            "- **Display magnification vs spatial resolution:** The synchronized `Zoom (%)` "
+            "control scales display size (`40%` to `150%`, default `70%`) for readability only; "
+            "it does not increase or alter actual MRI voxel resolution (`1.0 mm` isotropic).\n"
+            "- **Display-only MRI rendering:** Bilinear display smoothing affects only the "
+            "grayscale MRI visualization; `Native pixels` renders unsmoothed voxels, and all "
+            "categorical segmentation and error masks always use nearest-neighbor rendering.\n"
             "- **RAS+ orientation markers:** `L`/`R` (Left/Right), `P`/`A` (Posterior/Anterior), "
             "`I`/`S` (Inferior/Superior) verified from NIfTI affines.\n"
-            "- **Predictive entropy:** Fixed `0.0` to `1.0` scale across all cases; measures "
+            "- **Predictive entropy:** Fixed `0.00` to `1.00` scale across all cases; measures "
             "softmax class distribution ambiguity, not calibrated clinical failure probability.\n"
             "- **Evaluation-only 4th viewport:** Reference masks are available only in this "
             "offline research benchmark and are never used to compute operational review rankings."

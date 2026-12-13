@@ -18,8 +18,11 @@ from dashboard import (
     RGB_TERRACOTTA,
     compute_display_window,
     compute_error_overlay,
+    compute_viewport_dimensions,
     load_dashboard_artifacts,
+    render_entropy_colorbar_png,
     render_single_viewport,
+    render_viewport_png,
     resolve_artifact_config,
 )
 from evaluate import (
@@ -373,6 +376,47 @@ def test_render_single_viewport_all_modes_preserves_inputs() -> None:
 
     assert np.array_equal(sl_img, img_before)
     assert np.array_equal(sl_ent, ent_before)
+
+
+def test_zoom_geometry_and_identical_viewport_png_dimensions() -> None:
+    dims_70 = compute_viewport_dimensions((34, 52), aspect=1.0, zoom_pct=70)
+    dims_100 = compute_viewport_dimensions((34, 52), aspect=1.0, zoom_pct=100)
+    assert dims_70[0] < dims_100[0]
+    assert dims_70[1] < dims_100[1]
+    assert dims_70[0] == pytest.approx(round(dims_100[0] * 0.70), abs=2)
+
+    sl_img = np.linspace(-1.0, 2.0, 34 * 52, dtype=np.float32).reshape(34, 52)
+    sl_pred = np.zeros((34, 52), dtype=np.uint8)
+    sl_pred[10:20, 15:30] = 1
+    sl_gt = sl_pred.copy()
+    sl_ent = np.full((34, 52), 0.15, dtype=np.float32)
+
+    sizes = []
+    for kind in ("mri", "seg", "uncertainty", "eval"):
+        png = render_viewport_png(
+            sl_img=sl_img,
+            sl_pred=sl_pred,
+            sl_gt=sl_gt,
+            sl_ent=sl_ent,
+            aspect=1.0,
+            plane="Sagittal",
+            vmin=-1.0,
+            vmax=2.0,
+            viewport_kind=kind,
+            title=f"Viewport {kind}",
+            viewport_px=dims_70,
+        )
+        assert png[:8] == b"\x89PNG\r\n\x1a\n"
+        # PNG IHDR stores width & height as big-endian uint32 at bytes 16..24
+        w = int.from_bytes(png[16:20], "big")
+        h = int.from_bytes(png[20:24], "big")
+        sizes.append((w, h))
+
+    # All 4 viewports (including entropy) must have identical pixel dimensions
+    assert len(set(sizes)) == 1
+
+    cbar_png = render_entropy_colorbar_png(cmap_name="inferno", width_px=580)
+    assert cbar_png[:8] == b"\x89PNG\r\n\x1a\n"
 
 
 def test_proxy_group_isolation_and_split_completeness(tmp_path: Path) -> None:
