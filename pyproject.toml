@@ -1,0 +1,20 @@
+[project]
+name = "scanmagnify"
+version = "0.1.0"
+description = "Uncertainty-aware 3D MRI segmentation and quality review prioritization research prototype."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Samira Sadeghi" }]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
