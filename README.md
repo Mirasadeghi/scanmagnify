@@ -226,8 +226,7 @@ print(
 
 ## Author and licenses
 
-**Samira Sadeghi**
-M.Sc. Data Science candidate - Medical Imaging, Machine Learning and Applied AI
+**Samira Sadeghi** - Medical Imaging, Machine Learning and Applied AI
 
 - Authored code in this repository: **MIT License** ([LICENSE](LICENSE))
 - Public MRI arrays (`demo_data/viewer_cases.npz`, `20.43 MiB`) and MRI screenshots (`images/`): **CC BY-SA 4.0** (https://creativecommons.org/licenses/by-sa/4.0/) - adapted from Medical Segmentation Decathlon Task01 BrainTumour (`release 2.0 04/05/2018`, BraTS 2016/2017 benchmark; see [demo_data/ATTRIBUTION.md](demo_data/ATTRIBUTION.md))
