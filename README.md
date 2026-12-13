@@ -1,5 +1,12 @@
 # ScanMagnify - Medical Imaging Quality Intelligence
 
+[![CI](https://github.com/Mirasadeghi/scanmagnify/actions/workflows/ci.yml/badge.svg)](https://github.com/Mirasadeghi/scanmagnify/actions/workflows/ci.yml)
+[![Streamlit App](https://img.shields.io/badge/Live%20Demo-Streamlit%20Cloud-4F171A)](https://scanmagnify.streamlit.app)
+[![License: MIT](https://img.shields.io/badge/Code%20License-MIT-376F85)](LICENSE)
+
+**Repository:** https://github.com/Mirasadeghi/scanmagnify  
+**Live public workstation:** https://scanmagnify.streamlit.app
+
 **Can medical AI recognize when its predictions need a second look?**
 
 ScanMagnify is a lightweight, reproducible medical imaging AI research prototype that segments Whole Tumour regions in full-brain 3D FLAIR MRI volumes and evaluates whether single-pass predictive uncertainty can prioritize potentially inaccurate segmentations for human quality review.
@@ -46,7 +53,7 @@ Crucially, the project separates **segmentation accuracy**, **predictive uncerta
 
 ### Option A - Public demo mode (no raw dataset, PyTorch, or MONAI required)
 
-Run the lightweight workstation immediately using the precomputed `20.43 MiB` `demo_data/` bundle (`8` full-resolution `(240, 240, 155)` test cases):
+Try the live hosted workstation at **https://scanmagnify.streamlit.app** (running `8` precomputed full-resolution `(240, 240, 155)` public research examples with no live GPU inference), or run the lightweight `20.43 MiB` `demo_data/` bundle locally:
 
 ```bash
 python3.11 -m venv .venv
@@ -108,7 +115,7 @@ An initial iteration of ScanMagnify (preserved cleanly under Git tag `hippocampu
 
 ---
 
-## Actual measured results (Frozen internal test split, n = 37)
+## Actual measured results (Exploratory frozen internal test split, n = 37)
 
 | Metric | Measured result |
 |---|---|
@@ -117,9 +124,9 @@ An initial iteration of ScanMagnify (preserved cleanly under Git tag `hippocampu
 | Valid HD95 (Whole Tumour) | `17.1352 mm` mean / `8.3666 mm` median (`0` undefined cases) |
 | Experimental low-quality cases (`Dice < 0.75159`) | `11` of `37` cases |
 | Empty-mask safeguard triggered | `0` of `37` cases |
-| Uncertainty-error Spearman correlation | `rho = 0.8215` (`p = 4.66e-10`) |
+| Uncertainty-error Spearman correlation | `rho = 0.8215` (`p < 0.001`, exact `4.66e-10`) |
 | Failure detection AUROC / Average Precision | `0.934` / `0.873` |
-| Review budget 20% (`7` of `37` flagged, `18.9%` workload) | `6 / 11` low-quality captured (`54.5%`) vs `2.08 / 11` (`18.9%`) expected random (Oracle: `7 / 11`) |
+| Requested 20% budget (`7` of `37` flagged, `18.9%` workload) | `6 / 11` low-quality captured (`54.5%`) vs `2.08 / 11` (`18.9%`) expected random (Oracle: `7 / 11`) |
 | Mean unreviewed error at 20% budget | `0.1591` (uncertainty) vs `0.2078` (random baseline) |
 | Inference latency (M1 Pro MPS, full-grid pipeline) | `658.04 ms` mean (`638.81 ms` median) per volume |
 
@@ -129,8 +136,8 @@ An initial iteration of ScanMagnify (preserved cleanly under Git tag `hippocampu
 
 **On full-brain FLAIR Whole Tumour segmentation, foreground-focused predictive entropy strongly tracks case-level segmentation error and substantially improves low-quality review capture over random selection.**
 
-- Across the `37` frozen test volumes, case uncertainty correlates monotonically with observed `1 - Dice` error (`Spearman rho = 0.8215`, `p = 4.66e-10`) and ranks experimental low-quality segmentations with `AUROC = 0.934` and `AP = 0.873`.
-- Under the predefined `20%` review budget (`7` cases flagged), uncertainty ranking captured `6` of `11` low-quality cases (`54.5%`, vs `2.08` expected randomly and `7` oracle upper bound), reducing mean segmentation error among the remaining `30` unreviewed cases from `0.2078` to `0.1591`. All `6` top-ranked cases (`BRATS_175`, `BRATS_087`, `BRATS_177`, `BRATS_069`, `BRATS_167`, `BRATS_359`) were actual low-quality segmentations.
+- Across the `37` frozen test volumes in this exploratory internal benchmark, case uncertainty correlates monotonically with observed `1 - Dice` error (`Spearman rho = 0.8215`, `p < 0.001`, `4.66e-10`) and ranks experimental low-quality segmentations with `AUROC = 0.934` and `AP = 0.873` (measuring failure ranking only, not clinical tumour diagnosis).
+- Under a requested `20%` review budget (actual integer workload: `7` of `37` volumes, `18.9%`), uncertainty ranking captured `6` of `11` low-quality cases (`54.5%`, vs `2.08` expected randomly and `7` oracle upper bound), reducing mean segmentation error among the remaining `30` unreviewed cases from `0.2078` to `0.1591`. All `6` top-ranked cases (`BRATS_175`, `BRATS_087`, `BRATS_177`, `BRATS_069`, `BRATS_167`, `BRATS_359`) were actual low-quality segmentations, while `5` of `11` low-quality cases remained unreviewed.
 - Even with strong discrimination on this `n=37` benchmark, predictive entropy remains uncalibrated relative to clinical failure severity, and flagged outputs still leave `5` of `11` below-cutoff cases unreviewed at `20%` capacity.
 
 ---
