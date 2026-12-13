@@ -3,7 +3,7 @@
 ## Scope and Safety
 - Work strictly inside `/Users/samira/Projects/ScanMagnify`.
 - Do not modify `BankMagnify`, `FraudMagnify`, or unrelated projects.
-- Use public research data only (`Task04_Hippocampus`, CC BY-SA 4.0). Do not use confidential clinical files or unpublished thesis data.
+- Use public research data only (`Task01_BrainTumour`, CC BY-SA 4.0). Do not use confidential clinical files or unpublished thesis data.
 - Keep zero additional paid spend (EUR 0).
 - Research prototype only. Never claim clinical readiness, diagnostic validity, or patient safety.
 
@@ -19,14 +19,16 @@
 
 ## Scientific and Evaluation Discipline
 - Freeze `artifacts/splits.json` before model training and never tune thresholds or hyperparameters on the test split.
-- Canonical RAS+ orientation (`nibabel.as_closest_canonical`): during training augmentation, allow Left-Right flips along axis 0 only; NEVER flip Anterior-Posterior (axis 1) or Inferior-Superior (axis 2).
-- Never interpolate segmentation masks with continuous/linear interpolation; use exact inverse padding/cropping or nearest-neighbor only.
-- Predictive entropy is normalized to `[0, 1]` via `H / log(K)`. It measures predicted class distribution uncertainty, NOT calibrated probability of clinical failure.
+- Canonical RAS+ orientation (`nibabel.as_closest_canonical`), FLAIR channel `0` only, binary Whole Tumour target (union of raw labels `1, 2, 3`).
+- During training augmentation, allow Left-Right flips along axis 0 only and keep skull-stripped background strictly `0.0`.
+- Apply intensity normalization strictly over non-zero brain voxels; use image-derived non-zero brain cropping (`BRAIN_CROP_MARGIN=4`) and restore all predictions and entropy maps onto the full canonical `(240, 240, 155)` spatial grid.
+- Never interpolate segmentation masks with continuous/linear interpolation; use exact inverse padding/uncropping or nearest-neighbor only.
+- Predictive entropy is normalized to `[0, 1]` via `H / log(2)`. It measures predicted class distribution uncertainty, NOT calibrated probability of clinical failure.
 - Case-level uncertainty uses dilated predicted foreground only (never reference masks). Empty predicted foreground is handled by the explicit safeguard (`Empty-mask safeguard`).
-- Freeze the experimental low-quality Dice cutoff on validation data before inspecting test results.
+- Freeze the experimental low-quality Dice cutoff (`val Q1`) on validation data before inspecting test results.
 
 ## Visual and Public Demo Contract
-- Brand palette: Signature Burgundy `#4F171A`, Deep Wine `#361213`, Warm Ivory `#ECE8E7`, Soft Stone `#D5D2CF`, Warm Taupe `#A9A19C`, Dark Espresso `#1C0908`, Canvas `#FAF9F7`.
-- Medical workstation: 2x2 synchronized viewports on dark charcoal `#16171A`, grayscale MRI (never Burgundy-tinted), Anterior Teal `#318579`, Posterior Amber `#E6B450`, fixed uncertainty scale `0.0` to `1.0` (`inferno` or `magma`). Display-only bilinear MRI smoothing must never alter source data or categorical masks (always nearest-neighbor).
-- Public demo mode (`demo_data/`) must start cleanly without `data/`, `artifacts/`, or GPU, and without displaying missing-file warnings.
-- Dataset split disclosure: MSD Task04 `release 1.0 04/05/2018` (`390` volumes, `260` labeled) lacks confirmed subject IDs; consecutive odd-even `(2k-1, 2k)` pairing is strongly suspected (`r=0.9996`). The primary benchmark uses conservative proxy grouping `group_id = (numeric_volume_id + 1) // 2` with `0` cross-split overlaps (`182/41/37` volumes across `118/25/27` groups). Describe this as a group-aware internal evaluation using inferred bilateral hippocampus pairings, never as a verified patient-independent clinical evaluation.
+- Application shell palette: Signature Burgundy `#4F171A`, Deep Wine `#361213`, Warm Ivory `#ECE8E7`, Soft Stone `#D5D2CF`, Warm Taupe `#A9A19C`, Dark Espresso `#1C0908`, Canvas `#FAF9F7`.
+- High-contrast full-brain medical workstation: 2x2 synchronized Axial-first viewports on dark charcoal `#16171A`, grayscale FLAIR MRI (never Burgundy-tinted), Electric Cyan `#00E5FF` Whole Tumour prediction, Vivid Yellow `#FFD600` ground truth contour, Bright Emerald `#00E676` TP, Electric Blue `#448AFF` FP, Hot Pink `#FF1744` FN, and fixed uncertainty scale `0.0` to `1.0` (`plasma` default, `inferno` or `turbo` selectable). Display-only bilinear MRI smoothing and tight brain framing must never alter source data or categorical masks (always nearest-neighbor).
+- Public demo mode (`demo_data/`) must start cleanly without `data/`, `artifacts/`, PyTorch/MONAI, or GPU, and without displaying missing-file warnings.
+- Dataset split disclosure: MSD Task01 `release 2.0 04/05/2018` (`484` labeled glioma volumes, BraTS 2016/2017) uses anonymized `BRATS_XXX` identifiers without institutional patient IDs. Across `200` deterministically sampled cases (`seed=42`), a coarse-grid similarity audit detected `18` near-duplicate pairs (`brain corr = 1.0000` across cohorts); removing the `18` higher-ID duplicates left `182` distinct volumes (`108` train / `37` val / `37` test, with feasibility-inspected IDs and twins pinned to train).

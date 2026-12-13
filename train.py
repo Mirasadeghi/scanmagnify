@@ -1,9 +1,10 @@
-"""Training script for ScanMagnify lightweight 3D U-Net segmentation."""
+"""Training script for ScanMagnify lightweight 3D U-Net brain tumour segmentation."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -11,14 +12,18 @@ from typing import Any
 import numpy as np
 import torch
 from monai.losses import DiceCELoss
-from sklearn.model_selection import GroupShuffleSplit
 
-from evaluate import compute_dice_per_class, compute_mean_foreground_dice
+from evaluate import compute_dice_per_class
 from model import (
+    BRAIN_CROP_MARGIN,
     DEFAULT_MODEL_CONFIG,
     PAD_DIVISOR,
+    binarize_whole_tumour,
     build_unet,
+    compute_brain_crop_bbox,
     count_parameters,
+    crop_volume,
+    extract_flair_channel,
     load_nifti_canonical,
     normalize_volume,
     pad_to_divisible,
@@ -26,34 +31,50 @@ from model import (
     unpad_volume,
 )
 
+FEASIBILITY_DEV_IDS = ("BRATS_206", "BRATS_220", "BRATS_306", "BRATS_457")
 
-def infer_proxy_group_id(case_id: str) -> int:
-    """Infer conservative odd-even proxy group ID: (numeric_volume_id + 1) // 2.
 
-    Used only when confirmed participant identifiers are absent; pairs consecutive
-    odd-even IDs (e.g., 1 & 2, 3 & 4, 359 & 360) into the same inferred group.
-    """
-    token = case_id.rsplit("_", maxsplit=1)[-1]
-    if not token.isdigit():
-        raise ValueError(f"Cannot extract numeric volume ID from case_id '{case_id}'")
-    numeric_id = int(token)
-    if numeric_id < 1:
-        raise ValueError(f"Expected positive numeric volume ID, got {numeric_id} for '{case_id}'")
-    return (numeric_id + 1) // 2
+def select_deterministic_subset(
+    all_case_ids: list[str],
+    sample_count: int = 200,
+    train_count: int = 120,
+    val_count: int = 40,
+    test_count: int = 40,
+    seed: int = 42,
+) -> dict[str, list[str]]:
+    """Deterministically select subset and split with feasibility dev cases kept out of test."""
+    if train_count + val_count + test_count != sample_count:
+        raise ValueError("Split counts must sum to sample_count")
+    sorted_ids = sorted(set(all_case_ids))
+    if len(sorted_ids) < sample_count:
+        raise ValueError(f"Need at least {sample_count} cases, got {len(sorted_ids)}")
+
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(len(sorted_ids))
+    selected = [sorted_ids[int(i)] for i in perm[:sample_count]]
+
+    forced_train = sorted(cid for cid in selected if cid in FEASIBILITY_DEV_IDS)
+    remaining = [cid for cid in selected if cid not in FEASIBILITY_DEV_IDS]
+    need_train = train_count - len(forced_train)
+    if need_train < 0:
+        raise ValueError("More feasibility dev cases than train_count")
+
+    train_ids = sorted(forced_train + remaining[:need_train])
+    val_ids = sorted(remaining[need_train : need_train + val_count])
+    test_ids = sorted(remaining[need_train + val_count : need_train + val_count + test_count])
+    return {"train": train_ids, "val": val_ids, "test": test_ids}
 
 
 def create_or_load_splits(
     data_dir: Path,
     splits_path: Path,
     seed: int = 42,
-    train_ratio: float = 0.70,
-    val_ratio: float = 0.15,
+    sample_count: int | None = None,
 ) -> dict[str, Any]:
-    """Create or load frozen group-aware train/val/test splits from dataset.json."""
+    """Load frozen splits.json or deterministically create one from dataset.json."""
     if splits_path.exists():
         with splits_path.open("r", encoding="utf-8") as handle:
-            existing = json.load(handle)
-        return existing
+            return json.load(handle)
 
     dataset_json = data_dir / "dataset.json"
     if not dataset_json.exists():
@@ -62,101 +83,51 @@ def create_or_load_splits(
     with dataset_json.open("r", encoding="utf-8") as handle:
         meta = json.load(handle)
 
-    case_ids: list[str] = []
-    for entry in meta.get("training", []):
-        img_rel = Path(entry["image"])
-        lbl_rel = Path(entry["label"])
-        if img_rel.name.startswith("._") or lbl_rel.name.startswith("._"):
-            continue
-        img_path = data_dir / img_rel
-        lbl_path = data_dir / lbl_rel
-        if not img_path.exists() or not lbl_path.exists():
-            raise FileNotFoundError(f"Missing pair for entry: {entry}")
-        case_id = img_rel.name.removesuffix(".nii.gz")
-        case_ids.append(case_id)
-
-    case_ids = sorted(set(case_ids))
-    n_total = len(case_ids)
+    case_ids = sorted(
+        {
+            Path(entry["image"]).name.removesuffix(".nii.gz")
+            for entry in meta.get("training", [])
+            if not Path(entry["image"]).name.startswith("._")
+        }
+    )
+    n_total = len(case_ids) if sample_count is None else min(len(case_ids), sample_count)
     if n_total < 10:
         raise ValueError(f"Expected at least 10 labeled volumes, found {n_total}")
 
-    groups = np.array([infer_proxy_group_id(cid) for cid in case_ids], dtype=int)
-    unique_groups, group_sizes = np.unique(groups, return_counts=True)
-    if len(unique_groups) < 3:
-        raise ValueError(f"Need at least 3 inferred groups, found {len(unique_groups)}")
-
-    temp_ratio = 1.0 - train_ratio
-    val_within_temp = val_ratio / temp_ratio
-    test_within_temp = 1.0 - val_within_temp
-
-    gss_train = GroupShuffleSplit(n_splits=1, test_size=temp_ratio, random_state=seed)
-    train_idx, temp_idx = next(gss_train.split(case_ids, groups=groups))
-
-    gss_val_test = GroupShuffleSplit(n_splits=1, test_size=test_within_temp, random_state=seed)
-    val_rel, test_rel = next(gss_val_test.split(temp_idx, groups=groups[temp_idx]))
-    val_idx = temp_idx[val_rel]
-    test_idx = temp_idx[test_rel]
-
-    train_ids = sorted(case_ids[int(i)] for i in train_idx)
-    val_ids = sorted(case_ids[int(i)] for i in val_idx)
-    test_ids = sorted(case_ids[int(i)] for i in test_idx)
-
-    # Strict volume and inferred-group isolation assertions
-    if (
-        set(train_ids) & set(val_ids)
-        or set(train_ids) & set(test_ids)
-        or set(val_ids) & set(test_ids)
-    ):
-        raise RuntimeError("Volume overlap detected across data splits.")
-    if len(train_ids) + len(val_ids) + len(test_ids) != n_total:
-        raise RuntimeError("Not all labeled volumes were assigned across splits.")
-
-    train_groups = {infer_proxy_group_id(cid) for cid in train_ids}
-    val_groups = {infer_proxy_group_id(cid) for cid in val_ids}
-    test_groups = {infer_proxy_group_id(cid) for cid in test_ids}
-
-    if (train_groups & val_groups) or (train_groups & test_groups) or (val_groups & test_groups):
-        raise RuntimeError("Inferred proxy group overlap detected across splits.")
+    n_train = round(n_total * 0.60)
+    n_val = round(n_total * 0.20)
+    n_test = n_total - n_train - n_val
+    splits = select_deterministic_subset(
+        case_ids,
+        sample_count=n_total,
+        train_count=n_train,
+        val_count=n_val,
+        test_count=n_test,
+        seed=seed,
+    )
 
     payload = {
-        "dataset": str(meta.get("name", "Hippocampus")),
+        "dataset": "Task01_BrainTumour",
+        "dataset_name": str(meta.get("name", "BRATS")),
         "license": str(meta.get("licence", "CC-BY-SA 4.0")),
+        "release": str(meta.get("release", "2.0 04/05/2018")),
         "reference": str(meta.get("reference", "")).strip(),
+        "modality": "FLAIR (channel 0 verified)",
+        "target": "Binary Whole Tumour (union of verified labels 1, 2, 3)",
         "seed": int(seed),
-        "grouping": "proxy_bilateral_pairs",
-        "grouping_rule": "group_id = (numeric_volume_id + 1) // 2",
-        "grouping_note": (
-            "Dataset filenames and NIfTI headers contain no confirmed participant identifiers. "
-            "Conservative proxy grouping assigns consecutive odd-even volume IDs to the same "
-            "inferred group; this is a group-aware internal evaluation rather than a verified "
-            "patient-independent external validation."
-        ),
-        "group_statistics": {
-            "total_labeled_volumes": n_total,
-            "total_inferred_groups": int(len(unique_groups)),
-            "groups_with_two_volumes": int(np.sum(group_sizes == 2)),
-            "groups_with_one_volume": int(np.sum(group_sizes == 1)),
-            "cross_split_group_overlaps": 0,
-        },
+        "grouping": "case_level_anonymized_brats_id",
+        "feasibility_dev_ids": list(FEASIBILITY_DEV_IDS),
+        "feasibility_ids_in_test": sorted(set(splits["test"]) & set(FEASIBILITY_DEV_IDS)),
         "counts": {
-            "total_labeled": n_total,
-            "train": len(train_ids),
-            "val": len(val_ids),
-            "test": len(test_ids),
+            "source_num_training": int(meta.get("numTraining", len(case_ids))),
+            "source_num_test_unlabeled": int(meta.get("numTest", 0)),
+            "selected_total": n_total,
+            "train": len(splits["train"]),
+            "val": len(splits["val"]),
+            "test": len(splits["test"]),
         },
-        "group_counts": {
-            "total_groups": int(len(unique_groups)),
-            "train": len(train_groups),
-            "val": len(val_groups),
-            "test": len(test_groups),
-        },
-        "splits": {
-            "train": train_ids,
-            "val": val_ids,
-            "test": test_ids,
-        },
+        "splits": splits,
     }
-
     splits_path.parent.mkdir(parents=True, exist_ok=True)
     with splits_path.open("w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
@@ -164,16 +135,36 @@ def create_or_load_splits(
 
 
 def load_case_pair(
-    data_dir: Path, case_id: str
+    data_dir: Path,
+    case_id: str,
 ) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float]]:
-    """Load canonical image and label arrays for one case ID."""
-    img_path = data_dir / "imagesTr" / f"{case_id}.nii.gz"
-    lbl_path = data_dir / "labelsTr" / f"{case_id}.nii.gz"
-    image, spacing, _ = load_nifti_canonical(img_path, dtype=np.float32)
-    label, _, _ = load_nifti_canonical(lbl_path, dtype=np.uint8)
+    """Load canonical FLAIR image and binary Whole Tumour mask for one case ID."""
+    flair_path = data_dir / "imagesTr_flair" / f"{case_id}.nii.gz"
+    wt_path = data_dir / "labelsTr_wt" / f"{case_id}.nii.gz"
+    if not flair_path.exists():
+        flair_path = data_dir / "imagesTr" / f"{case_id}.nii.gz"
+        wt_path = data_dir / "labelsTr" / f"{case_id}.nii.gz"
+
+    raw_img, spacing, _ = load_nifti_canonical(flair_path, dtype=np.float32)
+    raw_lbl, _, _ = load_nifti_canonical(wt_path, dtype=np.uint8)
+    image = extract_flair_channel(raw_img, flair_index=0)
+    label = binarize_whole_tumour(raw_lbl)
     if image.shape != label.shape:
         raise ValueError(f"Shape mismatch for {case_id}: {image.shape} vs {label.shape}")
     return image, label, spacing
+
+
+def preprocess_case_for_training(
+    image: np.ndarray,
+    label: np.ndarray,
+    crop_margin: int = BRAIN_CROP_MARGIN,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply image-derived brain crop and non-zero z-score normalization."""
+    bbox = compute_brain_crop_bbox(image, margin=crop_margin)
+    cropped_img = crop_volume(image, bbox)
+    cropped_lbl = crop_volume(label, bbox)
+    norm_img = normalize_volume(cropped_img, nonzero_only=True)
+    return norm_img.astype(np.float16), cropped_lbl.astype(np.uint8)
 
 
 def augment_training_pair(
@@ -181,26 +172,24 @@ def augment_training_pair(
     label: np.ndarray,
     rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply lightweight training-only augmentation preserving A-P anatomical labels.
-
-    Only Left-Right flips (axis 0 in canonical RAS+) are allowed because Anterior (1)
-    and Posterior (2) are anatomically asymmetric along axis 1.
-    """
-    aug_img = image.copy()
-    aug_lbl = label.copy()
+    """Apply lightweight training-only augmentation preserving skull-stripped zero background."""
+    aug_img = np.asarray(image, dtype=np.float32).copy()
+    aug_lbl = np.asarray(label, dtype=np.uint8).copy()
 
     if rng.random() < 0.5:
         aug_img = np.flip(aug_img, axis=0).copy()
         aug_lbl = np.flip(aug_lbl, axis=0).copy()
 
-    if rng.random() < 0.5:
-        scale = float(rng.uniform(0.9, 1.1))
-        shift = float(rng.uniform(-0.1, 0.1))
-        aug_img = aug_img * scale + shift
+    fg_mask = aug_img != 0.0
+    if np.any(fg_mask):
+        if rng.random() < 0.5:
+            scale = float(rng.uniform(0.9, 1.1))
+            shift = float(rng.uniform(-0.1, 0.1))
+            aug_img[fg_mask] = aug_img[fg_mask] * scale + shift
 
-    if rng.random() < 0.5:
-        noise = rng.normal(0.0, 0.05, size=aug_img.shape).astype(np.float32)
-        aug_img = aug_img + noise
+        if rng.random() < 0.5:
+            noise = rng.normal(0.0, 0.05, size=int(np.sum(fg_mask))).astype(np.float32)
+            aug_img[fg_mask] = aug_img[fg_mask] + noise
 
     return aug_img.astype(np.float32), aug_lbl.astype(np.uint8)
 
@@ -223,7 +212,7 @@ def select_device(requested: str = "auto") -> torch.device:
         if dev_name == "cpu":
             return dev
         try:
-            probe = build_unet().to(dev)
+            probe = build_unet(DEFAULT_MODEL_CONFIG).to(dev)
             loss_fn = DiceCELoss(include_background=False, to_onehot_y=True, softmax=True)
             x = torch.randn((1, 1, 16, 16, 16), device=dev, dtype=torch.float32)
             y = torch.zeros((1, 1, 16, 16, 16), device=dev, dtype=torch.long)
@@ -246,7 +235,9 @@ def prepare_tensors(
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, tuple[tuple[int, int], ...]]:
     """Pad normalized 3D image and integer label mask for UNet forward pass."""
-    padded_img, pad_widths = pad_to_divisible(image, divisor=PAD_DIVISOR)
+    padded_img, pad_widths = pad_to_divisible(
+        np.asarray(image, dtype=np.float32), divisor=PAD_DIVISOR
+    )
     padded_lbl, _ = pad_to_divisible(label, divisor=PAD_DIVISOR)
     x = torch.from_numpy(padded_img[None, None, ...]).to(device=device, dtype=torch.float32)
     y = torch.from_numpy(padded_lbl[None, None, ...]).to(device=device, dtype=torch.long)
@@ -259,12 +250,11 @@ def evaluate_split(
     loss_fn: DiceCELoss,
     device: torch.device,
 ) -> dict[str, float]:
-    """Run deterministic validation evaluation on unpadded canonical grids."""
+    """Run deterministic validation evaluation on unpadded canonical brain-cropped grids."""
     model.eval()
     losses: list[float] = []
-    mean_dices: list[float] = []
-    ant_dices: list[float] = []
-    post_dices: list[float] = []
+    wt_dices: list[float] = []
+    empty_preds = 0
 
     with torch.no_grad():
         for _, norm_img, label in cases:
@@ -276,61 +266,140 @@ def evaluate_split(
             probs_padded = torch.softmax(logits, dim=1).squeeze(0).detach().cpu().numpy()
             probs = unpad_volume(probs_padded, pad_widths)
             pred_mask = np.argmax(probs, axis=0).astype(np.uint8)
+            if not np.any(pred_mask > 0):
+                empty_preds += 1
 
-            per_class = compute_dice_per_class(pred_mask, label, class_ids=(1, 2))
-            ant_dices.append(per_class[1])
-            post_dices.append(per_class[2])
-            mean_dices.append(compute_mean_foreground_dice(per_class))
+            per_class = compute_dice_per_class(pred_mask, label, class_ids=(1,))
+            wt_dices.append(per_class[1])
 
     return {
         "val_loss": float(np.mean(losses)),
-        "val_mean_dice": float(np.mean(mean_dices)),
-        "val_anterior_dice": float(np.mean(ant_dices)),
-        "val_posterior_dice": float(np.mean(post_dices)),
+        "val_mean_dice": float(np.mean(wt_dices)),
+        "val_empty_predictions": float(empty_preds),
     }
 
 
-def run_overfit_test(
+def _load_split_cases(
     data_dir: Path,
     case_ids: list[str],
+) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    loaded: list[tuple[str, np.ndarray, np.ndarray]] = []
+    for cid in case_ids:
+        img, lbl, _ = load_case_pair(data_dir, cid)
+        norm_crop, lbl_crop = preprocess_case_for_training(img, lbl)
+        loaded.append((cid, norm_crop, lbl_crop))
+    return loaded
+
+
+def _mps_memory_stats(device: torch.device) -> tuple[float, float]:
+    if device.type != "mps":
+        return 0.0, 0.0
+    torch.mps.synchronize()
+    alloc_mb = torch.mps.current_allocated_memory() / (1024.0**2)
+    drv_mb = torch.mps.driver_allocated_memory() / (1024.0**2)
+    return alloc_mb, drv_mb
+
+
+def run_benchmark_and_overfit_test(
+    data_dir: Path,
+    artifacts_dir: Path,
     device: torch.device,
     seed: int = 42,
-    steps: int = 40,
-) -> None:
-    """Verify forward/backward optimization on 2 training volumes."""
+) -> dict[str, Any]:
+    """Run preprocessing, forward/backward smoke test, 2-case overfit test, and 1 full epoch."""
     torch.manual_seed(seed)
-    subset = case_ids[:2]
-    loaded = []
-    for cid in subset:
-        img, lbl, _ = load_case_pair(data_dir, cid)
-        loaded.append((cid, normalize_volume(img), lbl))
+    np.random.seed(seed)
+    rng = np.random.default_rng(seed)
 
-    model = build_unet(DEFAULT_MODEL_CONFIG).to(device)
-    loss_fn = DiceCELoss(include_background=False, to_onehot_y=True, softmax=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+    splits_meta = create_or_load_splits(
+        data_dir=data_dir,
+        splits_path=artifacts_dir / "splits.json",
+        seed=seed,
+    )
+    train_ids = splits_meta["splits"]["train"]
+    val_ids = splits_meta["splits"]["val"]
 
-    init_metrics = evaluate_split(model, loaded, loss_fn, device)
+    t_load0 = time.perf_counter()
+    train_cases = _load_split_cases(data_dir, train_ids)
+    val_cases = _load_split_cases(data_dir, val_ids)
+    load_sec = time.perf_counter() - t_load0
+    crop_shapes = np.array([c[1].shape for c in train_cases])
     print(
-        f"Overfit smoke test ({len(loaded)} cases on {device.type}) - "
-        f"initial loss: {init_metrics['val_loss']:.4f}, "
-        f"initial Dice: {init_metrics['val_mean_dice']:.4f}"
+        f"Loaded & cropped {len(train_cases)} train + {len(val_cases)} val in {load_sec:.1f}s | "
+        f"median crop={tuple(int(x) for x in np.median(crop_shapes, axis=0))}, "
+        f"max crop={tuple(int(x) for x in crop_shapes.max(axis=0))}"
     )
 
-    for step in range(1, steps + 1):
-        model.train()
-        for _, norm_img, lbl in loaded:
+    # 1. 2-case overfit smoke test (10 steps)
+    model_smoke = build_unet(DEFAULT_MODEL_CONFIG).to(device)
+    loss_fn = DiceCELoss(include_background=False, to_onehot_y=True, softmax=True)
+    opt_smoke = torch.optim.AdamW(model_smoke.parameters(), lr=3e-3, weight_decay=1e-4)
+    subset = train_cases[:2]
+    init_m = evaluate_split(model_smoke, subset, loss_fn, device)
+    print(
+        f"2-case overfit test ({device.type}): init loss={init_m['val_loss']:.4f}, "
+        f"init WT Dice={init_m['val_mean_dice']:.4f}"
+    )
+    for step in range(1, 11):
+        model_smoke.train()
+        for _, norm_img, lbl in subset:
             x, y, _ = prepare_tensors(norm_img, lbl, device)
-            optimizer.zero_grad(set_to_none=True)
-            logits = model(x)
+            opt_smoke.zero_grad(set_to_none=True)
+            logits = model_smoke(x)
             loss = loss_fn(logits, y)
             loss.backward()
-            optimizer.step()
-        if step in {1, 10, 20, steps}:
-            m = evaluate_split(model, loaded, loss_fn, device)
+            opt_smoke.step()
+        if step in {1, 5, 10}:
+            m = evaluate_split(model_smoke, subset, loss_fn, device)
             print(
-                f"  step {step:02d}/{steps}: loss={m['val_loss']:.4f}, "
-                f"mean_dice={m['val_mean_dice']:.4f}"
+                f"  smoke step {step:02d}/10: loss={m['val_loss']:.4f}, "
+                f"WT Dice={m['val_mean_dice']:.4f}"
             )
+    del model_smoke, opt_smoke
+    if device.type == "mps":
+        torch.mps.empty_cache()
+
+    # 2. Representative 1 full training epoch + 1 validation pass
+    model = build_unet(DEFAULT_MODEL_CONFIG).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    n_params = count_parameters(model)
+
+    t_tr0 = time.perf_counter()
+    model.train()
+    tr_losses: list[float] = []
+    for idx in rng.permutation(len(train_cases)):
+        _, norm_img, lbl = train_cases[int(idx)]
+        aug_img, aug_lbl = augment_training_pair(norm_img, lbl, rng)
+        x, y, _ = prepare_tensors(aug_img, aug_lbl, device)
+        optimizer.zero_grad(set_to_none=True)
+        logits = model(x)
+        loss = loss_fn(logits, y)
+        loss.backward()
+        optimizer.step()
+        tr_losses.append(float(loss.item()))
+    alloc_mb, drv_mb = _mps_memory_stats(device)
+    train_ep_sec = time.perf_counter() - t_tr0
+
+    t_val0 = time.perf_counter()
+    val_m = evaluate_split(model, val_cases, loss_fn, device)
+    val_ep_sec = time.perf_counter() - t_val0
+
+    free_gb = shutil.disk_usage(data_dir).free / (1024.0**3)
+    report = {
+        "device": device.type,
+        "n_params": n_params,
+        "preprocess_load_sec": round(load_sec, 2),
+        "one_train_epoch_sec": round(train_ep_sec, 2),
+        "one_val_epoch_sec": round(val_ep_sec, 2),
+        "total_epoch_sec": round(train_ep_sec + val_ep_sec, 2),
+        "epoch1_train_loss": round(float(np.mean(tr_losses)), 4),
+        "epoch1_val_wt_dice": round(val_m["val_mean_dice"], 4),
+        "mps_alloc_mb": round(alloc_mb, 1),
+        "mps_driver_mb": round(drv_mb, 1),
+        "free_disk_gib": round(free_gb, 2),
+    }
+    print("BENCHMARK SUMMARY:", json.dumps(report, indent=2))
+    return report
 
 
 def train_model(
@@ -343,7 +412,7 @@ def train_model(
     seed: int = 42,
     requested_device: str = "auto",
 ) -> dict[str, Any]:
-    """Train 3D U-Net with early stopping on validation Dice and save best checkpoint."""
+    """Train 3D U-Net with early stopping on validation Whole Tumour Dice."""
     torch.manual_seed(seed)
     np.random.seed(seed)
     rng = np.random.default_rng(seed)
@@ -356,19 +425,12 @@ def train_model(
     device = select_device(requested_device)
     print(f"Training on device: {device.type} | train={len(train_ids)}, val={len(val_ids)}")
 
-    train_cases = []
-    for cid in train_ids:
-        img, lbl, _ = load_case_pair(data_dir, cid)
-        train_cases.append((cid, normalize_volume(img), lbl))
-
-    val_cases = []
-    for cid in val_ids:
-        img, lbl, _ = load_case_pair(data_dir, cid)
-        val_cases.append((cid, normalize_volume(img), lbl))
+    train_cases = _load_split_cases(data_dir, train_ids)
+    val_cases = _load_split_cases(data_dir, val_ids)
 
     model = build_unet(DEFAULT_MODEL_CONFIG).to(device)
     n_params = count_parameters(model)
-    print(f"Model: MONAI 3D UNet | trainable parameters: {n_params:,}")
+    print(f"Model: MONAI 3D UNet (out_channels=2) | trainable parameters: {n_params:,}")
 
     loss_fn = DiceCELoss(include_background=False, to_onehot_y=True, softmax=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
@@ -398,6 +460,8 @@ def train_model(
             optimizer.step()
             train_losses.append(float(loss.item()))
 
+        if device.type == "mps":
+            torch.mps.synchronize()
         scheduler.step()
         val_metrics = evaluate_split(model, val_cases, loss_fn, device)
         ep_duration = time.perf_counter() - ep_start
@@ -408,8 +472,7 @@ def train_model(
             "train_loss": round(train_loss, 5),
             "val_loss": round(val_metrics["val_loss"], 5),
             "val_mean_dice": round(val_metrics["val_mean_dice"], 5),
-            "val_anterior_dice": round(val_metrics["val_anterior_dice"], 5),
-            "val_posterior_dice": round(val_metrics["val_posterior_dice"], 5),
+            "val_empty_predictions": int(val_metrics["val_empty_predictions"]),
             "lr": round(float(optimizer.param_groups[0]["lr"]), 7),
             "duration_sec": round(ep_duration, 2),
         }
@@ -425,10 +488,11 @@ def train_model(
                 model,
                 DEFAULT_MODEL_CONFIG,
                 metadata={
+                    "dataset": "Task01_BrainTumour",
+                    "modality": "FLAIR",
+                    "target": "Whole Tumour (binary)",
                     "best_epoch": best_epoch,
                     "best_val_mean_dice": round(best_val_dice, 5),
-                    "best_val_anterior_dice": round(val_metrics["val_anterior_dice"], 5),
-                    "best_val_posterior_dice": round(val_metrics["val_posterior_dice"], 5),
                     "seed": seed,
                     "device_trained": device.type,
                     "n_params": n_params,
@@ -441,10 +505,10 @@ def train_model(
         print(
             f"Epoch {epoch:02d}/{max_epochs} ({ep_duration:.1f}s) | "
             f"train_loss={train_loss:.4f} | val_loss={val_metrics['val_loss']:.4f} | "
-            f"val_dice={val_metrics['val_mean_dice']:.4f} "
-            f"(ant={val_metrics['val_anterior_dice']:.4f}, "
-            f"post={val_metrics['val_posterior_dice']:.4f})"
-            f"{marker}"
+            f"val_wt_dice={val_metrics['val_mean_dice']:.4f} "
+            f"(empty={int(val_metrics['val_empty_predictions'])})"
+            f"{marker}",
+            flush=True,
         )
 
         if epochs_without_improve >= patience:
@@ -453,6 +517,7 @@ def train_model(
 
     total_duration_sec = time.perf_counter() - train_start
     history_payload = {
+        "dataset": "Task01_BrainTumour",
         "device": device.type,
         "seed": seed,
         "max_epochs": max_epochs,
@@ -472,42 +537,37 @@ def train_model(
 
     print(
         f"Training finished in {total_duration_sec:.1f}s | "
-        f"best_epoch={best_epoch} | best_val_mean_dice={best_val_dice:.4f}"
+        f"best_epoch={best_epoch} | best_val_wt_dice={best_val_dice:.4f}"
     )
     return history_payload
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train ScanMagnify 3D U-Net segmentation model.")
-    parser.add_argument("--data-dir", type=Path, default=Path("data/Task04_Hippocampus"))
+    parser = argparse.ArgumentParser(description="Train ScanMagnify 3D U-Net on Task01 FLAIR.")
+    parser.add_argument("--data-dir", type=Path, default=Path("data/Task01_BrainTumour"))
     parser.add_argument("--artifacts-dir", type=Path, default=Path("artifacts"))
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--patience", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--device", type=str, default="auto", choices=["auto", "mps", "cuda", "cpu"]
     )
     parser.add_argument(
-        "--overfit-test",
+        "--benchmark-epoch",
         action="store_true",
-        help="Run a 2-case overfitting smoke test without overwriting trained artifacts.",
+        help="Run 2-case overfit smoke test and 1 representative epoch timing/memory benchmark.",
     )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    if args.overfit_test:
-        splits = create_or_load_splits(
-            data_dir=args.data_dir,
-            splits_path=args.artifacts_dir / "splits.json",
-            seed=args.seed,
-        )
+    if args.benchmark_epoch:
         device = select_device(args.device)
-        run_overfit_test(
+        run_benchmark_and_overfit_test(
             data_dir=args.data_dir,
-            case_ids=splits["splits"]["train"],
+            artifacts_dir=args.artifacts_dir,
             device=device,
             seed=args.seed,
         )

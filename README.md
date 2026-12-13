@@ -2,7 +2,7 @@
 
 **Can medical AI recognize when its predictions need a second look?**
 
-ScanMagnify is a lightweight, reproducible medical imaging AI research prototype that segments the anterior and posterior hippocampus in 3D T1-weighted MRI volumes and evaluates whether single-pass predictive uncertainty can prioritize potentially inaccurate segmentations for human quality review.
+ScanMagnify is a lightweight, reproducible medical imaging AI research prototype that segments Whole Tumour regions in full-brain 3D FLAIR MRI volumes and evaluates whether single-pass predictive uncertainty can prioritize potentially inaccurate segmentations for human quality review.
 
 > **Research prototype. Not for diagnosis or clinical decision-making.** This educational benchmark is not a medical device, has no regulatory clearance, and is not validated for clinical workflows.
 
@@ -10,16 +10,16 @@ ScanMagnify is a lightweight, reproducible medical imaging AI research prototype
 
 ## Business and research problem
 
-Automated 3D segmentation models can achieve strong average overlap across a benchmark while still producing localized errors on individual scans. Reviewing every generated mask manually is time-consuming in high-volume research pipelines, so teams often ask whether an automated confidence or uncertainty signal can triage cases for human inspection.
+Automated 3D segmentation models can achieve solid average overlap across a benchmark while still producing poor masks on challenging individual scans. Reviewing every generated mask manually is time-consuming in large research pipelines, so teams often ask whether an uncertainty score can flag low-quality outputs for human inspection under constrained review capacity.
 
-ScanMagnify investigates this question empirically on a frozen test split:
+ScanMagnify investigates this question empirically on a frozen internal test split:
 
-1. Generate a 3D segmentation mask for anterior and posterior hippocampus.
+1. Generate a 3D binary Whole Tumour segmentation mask from full-brain FLAIR MRI.
 2. Compute voxel-level normalized predictive entropy from the softmax output.
-3. Aggregate entropy into a prediction-only case uncertainty score.
-4. Rank cases for human review and compare against random selection under constrained review budgets.
+3. Aggregate entropy over the dilated predicted foreground into a case-level uncertainty score.
+4. Rank cases for human review and compare against random selection across review budgets (`0%` to `100%`).
 
-Crucially, the project separates **segmentation accuracy**, **predictive uncertainty**, **observed errors**, and **clinical reliability**: uncertain outputs are not automatically wrong, and confident outputs are not guaranteed to be correct.
+Crucially, the project separates **segmentation accuracy**, **predictive uncertainty**, **observed errors**, and **clinical reliability**: high uncertainty does not guarantee an error, and low uncertainty never guarantees clinical safety.
 
 ---
 
@@ -27,24 +27,26 @@ Crucially, the project separates **segmentation accuracy**, **predictive uncerta
 
 ![ScanMagnify Dashboard Overview](images/dashboard-overview.png)
 
+![Full-Brain Synchronized 2x2 Workstation](images/segmentation-uncertainty.png)
+
 ---
 
 ## Main capabilities
 
-- **3D MRI segmentation:** Lightweight MONAI 3D U-Net (`282,610` parameters) trained with Dice + Cross-Entropy loss on canonical RAS+ MRI volumes.
-- **Predictive entropy:** Voxel-level Shannon entropy normalized to `[0, 1]` via `H / log(K)` with numerical zero-probability safeguards.
-- **Case-level uncertainty ranking:** Mean entropy computed strictly over the dilated predicted foreground (never reference masks), paired with an explicit `Empty-mask safeguard`.
-- **Human review capacity simulator:** Interactive budget simulation (`0%` to `100%`) comparing uncertainty ranking against analytical random review and an evaluation-only risk-coverage curve.
-- **Synchronized 2x2 medical imaging workstation:** Inspect Original MRI (with display-only window/level and optional bilinear display smoothing), Predicted segmentation (Teal Anterior, Amber Posterior, thin contours), Predictive entropy heatmap over MRI (`0.0-1.0` fixed scale), and an unmistakably labeled Evaluation-only 4th viewport (reference contours, foreground error, or Anterior/Posterior class error), plus focused single-viewport mode and quick-jump illustrative cases (`hippocampus_360`, `hippocampus_087`).
-- **Reusable evaluation workflow:** Streamlit-independent and PyTorch-independent metrics, ranking, and simulator functions in `evaluate.py`.
+- **Full-brain 3D FLAIR segmentation:** Lightweight MONAI 3D U-Net (`281,609` parameters) trained with Dice + Cross-Entropy loss (`include_background=False`) on canonical RAS+ full-brain FLAIR volumes (`240 x 240 x 155`, `1.0 mm` isotropic), using image-derived brain-bounding-box cropping during forward inference and full-grid spatial restoration afterward.
+- **Binary predictive entropy:** Voxel-level Shannon entropy normalized to `[0, 1]` via `H / log(2)` with zero-probability safeguards.
+- **Prediction-only review ranking:** Case uncertainty computed over the 2-iteration dilated predicted foreground mask (never reference labels), paired with an explicit `Empty-mask safeguard`.
+- **Human review capacity simulator:** Interactive budget simulation (`0%` to `100%`, floor-rounded) comparing uncertainty ranking against analytical random review and an evaluation-only risk-coverage curve.
+- **High-contrast 2x2 medical imaging workstation:** Axial-first synchronized inspection (with Coronal and Sagittal planes, display-only tight brain framing, zoom `50-150%`, Bilinear display vs Native pixels, and adjustable window/level) featuring Electric Cyan (`#00E5FF`) Whole Tumour predictions, Plasma/Inferno/Turbo (`0.00-1.00`) predictive entropy overlays, and an evaluation-only 4th viewport (Vivid Yellow `#FFD600` ground-truth contour or Bright Emerald / Electric Blue / Hot Pink TP/FP/FN error map).
+- **Reusable evaluation workflow:** Streamlit-independent and PyTorch-independent metrics, ranking, and review simulation functions in `evaluate.py`.
 
 ---
 
 ## Quick start
 
-### Option A - Public demo mode (no raw dataset or PyTorch required)
+### Option A - Public demo mode (no raw dataset, PyTorch, or MONAI required)
 
-Run the lightweight dashboard immediately using the precomputed `demo_data/` bundle:
+Run the lightweight workstation immediately using the precomputed `20.43 MiB` `demo_data/` bundle (`8` full-resolution `(240, 240, 155)` test cases):
 
 ```bash
 python3.11 -m venv .venv
@@ -63,87 +65,73 @@ source .venv/bin/activate
 pip install -r requirements-train.txt
 ```
 
-2. Download and extract the public dataset into `data/Task04_Hippocampus`:
+2. Fetch and verify the `200`-case `FLAIR` + binary `Whole Tumour` subset selectively via HTTP Range requests (automatically deduplicating verified BraTS 2016/2017 twin pairs down to `182` distinct brains without downloading the full `7.09 GiB` multi-modal archive):
 
 ```bash
-mkdir -p data
-curl -fsSL https://msd-for-monai.s3-us-west-2.amazonaws.com/Task04_Hippocampus.tar -o data/Task04_Hippocampus.tar
-tar -xf data/Task04_Hippocampus.tar -C data
+python fetch_task01_subset.py --sample-count 200 --seed 42
 ```
 
-3. Verify the forward/backward pass on 2 cases, train the 3D U-Net, and evaluate the frozen test split:
+3. Run the 2-case overfit smoke check and 1-epoch hardware benchmark, train the 3D U-Net on MPS/CPU/CUDA, and run frozen validation-cutoff + test evaluation:
 
 ```bash
-python train.py --overfit-test --device auto
-python train.py --epochs 30 --patience 8 --seed 42 --device auto
-python evaluate.py --device cpu
+python train.py --benchmark-epoch --device auto
+python train.py --epochs 15 --patience 5 --seed 42 --device auto
+python evaluate.py --data-dir data/Task01_BrainTumour --artifacts-dir artifacts --demo-dir demo_data --device auto
 ```
 
-4. Launch the dashboard in local research mode and run automated tests:
+4. Launch the dashboard in local research mode and run automated checks:
 
 ```bash
 streamlit run dashboard.py --server.port 8505 --server.address 127.0.0.1
 pytest -v
 ruff check .
+ruff format --check .
 ```
+
+---
+
+## Migration from cropped hippocampus ROIs (`hippocampus-v1`)
+
+An initial iteration of ScanMagnify (preserved cleanly under Git tag `hippocampus-v1` and archived locally outside tracked files) used `MSD Task04_Hippocampus`, which distributes small cropped `31x40x24` to `43x59x47` T1 ROIs without world-space crop offsets or publicly available original full-brain scans. Because whole-brain context could not be restored without fabricating anatomy, ScanMagnify migrated to **MSD Task01 BrainTumour** full-brain glioma MRI volumes so the workstation displays complete `240 x 240 x 155` brain anatomy with high-contrast overlays while reusing the same lightweight 3D U-Net, normalized predictive entropy, and review simulator architecture.
 
 ---
 
 ## Dataset and methodology
 
-- **Source:** Medical Segmentation Decathlon - Task04 Hippocampus ([medicaldecathlon.com](https://medicaldecathlon.com/)), attributed to Vanderbilt University Medical Center, `release 1.0 04/05/2018`.
-- **License:** Dataset files, the `12`-case `demo_data/viewer_cases.npz` subset, and rendered MRI screenshots in `images/` are licensed under **CC BY-SA 4.0** (https://creativecommons.org/licenses/by-sa/4.0/), kept separate from the **MIT** license on ScanMagnify code.
-- **Verified disk audit (`390` vs `394` reconciliation):** The downloaded official archive (`release 1.0 04/05/2018`) contains `260` labeled training volumes (`imagesTr`/`labelsTr`) and `130` unlabeled official test volumes (`imagesTs`), totaling `390` volumes (case IDs `1..394` with `4` omitted IDs: `31, 32, 85, 86`). Canonical `RAS` orientation, isotropic `1.0 x 1.0 x 1.0 mm` voxel spacing, spatial shapes ranging from `[31, 40, 24]` to `[43, 59, 47]`, labels `{0: background, 1: Anterior, 2: Posterior}`. Zero missing pairs, zero exact duplicates, and zero shape/std near-duplicates.
-- **Confirmed vs suspected grouping and conservative proxy split:** Filenames and NIfTI headers contain **no confirmed participant identifiers**. Statistical inspection of consecutive odd-even IDs `(2k-1, 2k)` across all `195` pairs shows `100%` matching voxel dtype and `r = 0.9996` mean/std intensity correlation (versus `r = 0.678` for `(2k, 2k+1)`), strongly indicating paired left/right hippocampus crops from the `195` source participants. In the initial volume-level benchmark (`182` train / `39` val / `39` test), this produced `12` suspected train-test, `8` val-test, and `17` train-val cross-split pairs. The primary benchmark therefore uses **group-aware internal evaluation using inferred bilateral hippocampus pairings** (`group_id = (numeric_volume_id + 1) // 2` via `GroupShuffleSplit`, `seed=42`) across the `260` labeled volumes (`170` inferred groups: `90` size-2 pairs, `80` size-1 singletons): `182` train (`118` groups) / `41` validation (`25` groups) / `37` frozen test (`27` groups), with **`0` cross-split proxy group overlaps**. Because true participant IDs are unconfirmed and this is a follow-up internal evaluation on an already examined dataset, patient-level independence and external clinical validity cannot be claimed.
-- **Preprocessing and augmentation:** Canonical `RAS+` loading via NiBabel, per-volume z-score normalization, zero-padding to multiples of `4` with exact inverse cropping (`unpad_volume`, zero label interpolation). Training-only augmentation applies Left-Right flips along axis 0 only (never Anterior-Posterior or Inferior-Superior) plus mild intensity scaling, shift, and Gaussian noise.
-- **Model and training (fresh from scratch):** MONAI 3D `UNet` (`channels=(16, 32, 64)`, `strides=(2, 2)`, `num_res_units=2`, `norm="instance"`, `282,610` trainable parameters), `DiceCELoss(include_background=False, to_onehot_y=True, softmax=True)`, `AdamW(lr=1e-3, weight_decay=1e-4)`, cosine annealing schedule, batch size `1`, max `30` epochs with early stopping (`patience=8`) on Apple M1 Pro `mps`. Best checkpoint selected exclusively on validation mean foreground Dice (`best_epoch=20`, `val_mean_dice=0.8630`, `28` epochs executed in `255.4s`).
-- **Frozen evaluation protocol:** Before inspecting grouped test labels, the experimental low-quality threshold was derived and frozen as the validation lower quartile (`Q1`) mean foreground Dice: `0.84531`. Case uncertainty aggregates normalized entropy over the 2-iteration dilated predicted foreground mask (`Empty-mask safeguard` ranks empty predictions first).
+- **Source:** Medical Segmentation Decathlon - Task01 BrainTumour ([medicaldecathlon.com](https://medicaldecathlon.com/)), AWS Open Data (`s3://msd-for-monai/Task01_BrainTumour.tar`, `7,608,266,240` bytes, `release 2.0 04/05/2018`, derived from BraTS 2016 and 2017 multi-institutional glioma scans at `https://www.med.upenn.edu/sbia/brats2017.html`).
+- **License:** Source data, the `8`-case `demo_data/viewer_cases.npz` bundle (`20.43 MiB`), and MRI screenshots in `images/` are licensed under **CC BY-SA 4.0** (https://creativecommons.org/licenses/by-sa/4.0/), kept separate from the **MIT** license on ScanMagnify code.
+- **Verified dataset properties:** `484` labeled training cases and `266` official unlabeled test cases (`750` total), canonical `RAS+` orientation, `240 x 240 x 155 x 4` dimensions, `1.0 x 1.0 x 1.0 mm` voxel spacing, modalities `{0: FLAIR, 1: T1w, 2: t1gd, 3: T2w}`, labels `{0: background, 1: edema, 2: non-enhancing tumor, 3: enhancing tumour}`.
+- **Modality, target, and duplicate-pair audit:** Uses `FLAIR` (channel `0`) only and converts verified labels into binary **Whole Tumour** (`1 = labels 1, 2, or 3`, `0 = background`). From `200` deterministically sampled labeled cases (`seed=42`, `1,878.82 MiB` verified via HTTP Range), `0` exact SHA-256 duplicates were found, but cross-cohort FLAIR similarity auditing flagged `18` near-duplicate twin pairs (`brain corr = 1.0000`, `WT IoU = 0.8956-1.0000`) reflecting BraTS 2016/2017 overlap inside MSD Task01 (`0` other pairs above cosine similarity `0.95`). Dropping the `18` higher-ID twins left **`182` distinct volumes**, split deterministically (`seed=42`) into **`108` train / `37` validation / `37` frozen test**, with feasibility-inspected cases (`BRATS_206`, `BRATS_306`, `BRATS_457`) and kept twin `BRATS_220` pinned to `train` (`0` feasibility/twin IDs in `test`).
+- **Preprocessing and restoration:** Non-zero brain-only z-score normalization (`nonzero_only=True`, keeping skull-stripped zero background exact `0.0`), image-derived brain-bounding-box crop (`margin=4`, verified `0` truncated tumour voxels across all `200` downloaded cases), and padding to multiples of `4`. During inference, outputs (`pred_mask`, `entropy_map`, `probs`) are unpadded and restored onto the full canonical `(240, 240, 155)` spatial grid with zero continuous mask interpolation.
+- **Model and training (fresh from scratch on Apple M1 Pro `mps`):** MONAI 3D `UNet` (`channels=(16, 32, 64)`, `strides=(2, 2)`, `num_res_units=2`, `norm="instance"`, `out_channels=2`, `281,609` trainable parameters), `DiceCELoss(include_background=False, to_onehot_y=True, softmax=True)`, `AdamW(lr=1e-3, weight_decay=1e-4)`, cosine annealing schedule, batch size `1`, `15` epochs (`patience=5`) in `3602.2s` (`239s` avg/epoch; `4,980.8 MB` MPS driver peak). Best checkpoint selected strictly by validation Whole Tumour Dice (`best_epoch=15`, `val_mean_dice=0.79986`).
+- **Frozen uncertainty protocol:** Prior to test inspection, the validation lower quartile (`Q1`) Whole Tumour Dice cutoff was frozen at `0.75159` (`val_median_dice=0.85129`).
 
 ---
 
-## Actual measured results (Primary experiment: group-aware internal test split, n = 37)
+## Actual measured results (Frozen internal test split, n = 37)
 
 | Metric | Measured result |
 |---|---|
-| Test volumes / inferred groups | `37` volumes / `27` inferred groups (`0` cross-split overlaps) |
-| Mean / median foreground Dice | `0.87645` / `0.88467` (SD `0.03589`, IQR `0.03236`) |
-| Anterior / Posterior hippocampus Dice | `0.88270` / `0.87021` |
-| Valid HD95 (Anterior / Posterior / Mean) | `1.3901 mm` / `1.3479 mm` / `1.3690 mm` (`0` undefined cases) |
-| Experimental low-quality cases (`Dice < 0.84531`) | `8` of `37` cases |
+| Test cases evaluated | `37` distinct full-brain FLAIR volumes (`0` duplicates) |
+| Mean / median Whole Tumour Dice | `0.79215` / `0.84449` (SD `0.15602`, IQR `0.14847`) |
+| Valid HD95 (Whole Tumour) | `17.1352 mm` mean / `8.3666 mm` median (`0` undefined cases) |
+| Experimental low-quality cases (`Dice < 0.75159`) | `11` of `37` cases |
 | Empty-mask safeguard triggered | `0` of `37` cases |
-| Uncertainty-error Spearman correlation | `rho = 0.1325` (`p = 0.4343`) |
-| Failure detection AUROC / Average Precision | `0.634` / `0.408` |
-| Review budget 20% (`7` of `37` flagged, `18.9%` workload) | `2 / 8` low-quality captured (`25.0%`) vs `1.51 / 8` (`18.9%`) expected random |
-| Mean unreviewed error at 20% budget | `0.1233` (uncertainty) vs `0.1235` (random baseline) |
-| Inference latency (M1 Pro CPU, single pass) | `10.99 ms` mean (`11.04 ms` median) per volume |
-
-### Original (volume-level) vs Primary (group-aware) comparison
-
-| Metric | Original experiment (volume-level split) | Primary experiment (group-aware proxy split) |
-|---|---|---|
-| Split strategy | Random volume-level (`seed=42`) | `GroupShuffleSplit` on `(numeric_id + 1) // 2` (`seed=42`) |
-| Volume counts (train / val / test) | `182 / 39 / 39` | `182 / 41 / 37` |
-| Group counts (train / val / test) | Not grouped (`170` total inferred) | `118 / 25 / 27` (`170` total inferred) |
-| Suspected cross-split pair overlap | `12` train-test, `8` val-test, `17` train-val | `0` under inferred proxy grouping |
-| Frozen val Q1 Dice cutoff | `0.85036` (`5` low-quality test cases) | `0.84531` (`8` low-quality test cases) |
-| Mean foreground Dice | `0.88031` | `0.87645` |
-| Anterior / Posterior Dice | `0.88934` / `0.87129` | `0.88270` / `0.87021` |
-| Mean HD95 (mm) | `1.3046` (`0` undefined) | `1.3690` (`0` undefined) |
-| Uncertainty-error Spearman rho | `0.0121` (`p = 0.9415`) | `0.1325` (`p = 0.4343`) |
-| Failure detection AUROC / AP | `0.365` / `0.123` | `0.634` / `0.408` |
-| 20% review capture vs random | `1 / 5` (`20.0%`) vs `0.90` random (`7 / 39` flagged) | `2 / 8` (`25.0%`) vs `1.51` random (`7 / 37` flagged) |
-
-*Note: These two experiments evaluate different test volume subsets (`39` vs `37` scans) and separate validation-derived low-quality cutoffs (`0.85036` vs `0.84531`). They are not directly paired statistical measurements, and numerical differences cannot be attributed exclusively to leakage prevention.*
+| Uncertainty-error Spearman correlation | `rho = 0.8215` (`p = 4.66e-10`) |
+| Failure detection AUROC / Average Precision | `0.934` / `0.873` |
+| Review budget 20% (`7` of `37` flagged, `18.9%` workload) | `6 / 11` low-quality captured (`54.5%`) vs `2.08 / 11` (`18.9%`) expected random (Oracle: `7 / 11`) |
+| Mean unreviewed error at 20% budget | `0.1591` (uncertainty) vs `0.2078` (random baseline) |
+| Inference latency (M1 Pro MPS, full-grid pipeline) | `658.04 ms` mean (`638.81 ms` median) per volume |
 
 ---
 
 ## Key finding
 
-**Good average segmentation performance does not guarantee reliable failure detection.**
+**On full-brain FLAIR Whole Tumour segmentation, foreground-focused predictive entropy strongly tracks case-level segmentation error and substantially improves low-quality review capture over random selection.**
 
-- Even after removing suspected cross-split bilateral pairing leakage (`mean Dice = 0.87645`, `mean HD95 = 1.3690 mm`), single-pass predictive entropy showed a weak, statistically non-significant association with segmentation error (`Spearman rho = 0.1325`, `p = 0.4343`; `AUROC = 0.634`, `AP = 0.408`).
-- At the predefined `20%` review budget (`7` of `37` cases flagged), uncertainty ranking captured `2` of `8` low-quality cases (`25.0%`) compared with `1.51` cases (`18.9%`) expected under random selection (`+0.49` cases above random, leaving mean unreviewed error at `0.1233` vs `0.1235` for random). There is no evidence of statistically meaningful superiority over random review.
-- Case inspection confirms why: the model can still make **confident boundary mistakes** (for example, `hippocampus_042` scored `0.8098` Dice while ranking `#34` of `37` with below-median uncertainty `0.0760`), while accurate cases near anatomical boundaries can carry higher entropy (`hippocampus_133` scored `0.9165` Dice yet ranked `#3` with `0.0863` uncertainty).
+- Across the `37` frozen test volumes, case uncertainty correlates monotonically with observed `1 - Dice` error (`Spearman rho = 0.8215`, `p = 4.66e-10`) and ranks experimental low-quality segmentations with `AUROC = 0.934` and `AP = 0.873`.
+- Under the predefined `20%` review budget (`7` cases flagged), uncertainty ranking captured `6` of `11` low-quality cases (`54.5%`, vs `2.08` expected randomly and `7` oracle upper bound), reducing mean segmentation error among the remaining `30` unreviewed cases from `0.2078` to `0.1591`. All `6` top-ranked cases (`BRATS_175`, `BRATS_087`, `BRATS_177`, `BRATS_069`, `BRATS_167`, `BRATS_359`) were actual low-quality segmentations.
+- Even with strong discrimination on this `n=37` benchmark, predictive entropy remains uncalibrated relative to clinical failure severity, and flagged outputs still leave `5` of `11` below-cutoff cases unreviewed at `20%` capacity.
 
 ---
 
@@ -151,18 +139,18 @@ ruff check .
 
 ```mermaid
 flowchart LR
-    A["3D MRI (NIfTI)"] --> B["Canonical RAS+ & Z-Score & Divisible Pad"]
-    B --> C["MONAI 3D U-Net (282,610 params)"]
-    C --> D["Unpadded Mask & Normalized Entropy (0-1)"]
-    D --> E["Dilated-FG Score & Frozen Evaluation"]
-    E --> F["Streamlit Quality Intelligence Dashboard"]
+    A["3D FLAIR MRI (240x240x155)"] --> B["RAS+ & Brain Crop (margin=4) & Non-Zero Z-Score"]
+    B --> C["MONAI 3D U-Net (281,609 params)"]
+    C --> D["Full-Grid Whole Tumour Mask & Entropy H/log(2)"]
+    D --> E["Dilated-FG Uncertainty & Review Simulator"]
+    E --> F["2x2 High-Contrast Workstation (Streamlit)"]
 ```
 
 ---
 
 ## Reusable evaluation example
 
-`evaluate.py` has zero Streamlit or PyTorch runtime dependencies and can evaluate uncertainty rankings from any compatible arrays or case-level table:
+`evaluate.py` has zero Streamlit or PyTorch runtime dependencies and can evaluate uncertainty rankings from any compatible case-level table:
 
 ```python
 import pandas as pd
@@ -172,37 +160,37 @@ cases = pd.DataFrame(
     [
         {
             "case_id": "scan_01",
-            "uncertainty_score": 0.42,
+            "uncertainty_score": 0.37,
             "is_empty_prediction": False,
-            "segmentation_error": 0.28,
+            "segmentation_error": 0.45,
             "is_low_quality": True,
         },
         {
             "case_id": "scan_02",
-            "uncertainty_score": 0.31,
+            "uncertainty_score": 0.32,
             "is_empty_prediction": False,
-            "segmentation_error": 0.11,
-            "is_low_quality": False,
-        },
-        {
-            "case_id": "scan_03",
-            "uncertainty_score": 0.19,
-            "is_empty_prediction": False,
-            "segmentation_error": 0.24,
+            "segmentation_error": 0.31,
             "is_low_quality": True,
         },
         {
-            "case_id": "scan_04",
-            "uncertainty_score": 0.14,
+            "case_id": "scan_03",
+            "uncertainty_score": 0.24,
             "is_empty_prediction": False,
-            "segmentation_error": 0.07,
+            "segmentation_error": 0.12,
+            "is_low_quality": False,
+        },
+        {
+            "case_id": "scan_04",
+            "uncertainty_score": 0.19,
+            "is_empty_prediction": False,
+            "segmentation_error": 0.15,
             "is_low_quality": False,
         },
         {
             "case_id": "scan_05",
-            "uncertainty_score": 0.11,
+            "uncertainty_score": 0.15,
             "is_empty_prediction": False,
-            "segmentation_error": 0.09,
+            "segmentation_error": 0.06,
             "is_low_quality": False,
         },
     ]
@@ -212,7 +200,8 @@ fd = compute_failure_detection_metrics(cases)
 budget_20 = simulate_review_policy(cases, review_capacity_pct=20.0, minutes_per_case=3.0)
 print(f"Spearman rho: {fd['spearman_rho']:.3f}, AUROC: {fd['auroc']:.3f}")
 print(
-    f"Flagged: {budget_20['n_reviewed']}, Captured: {budget_20['low_quality_captured']}/{budget_20['low_quality_total']}"
+    f"Flagged: {budget_20['n_reviewed']}, "
+    f"Captured: {budget_20['low_quality_captured']}/{budget_20['low_quality_total']}"
 )
 ```
 
@@ -220,12 +209,11 @@ print(
 
 ## Limitations and responsible use
 
-- **Educational research prototype only:** Not intended for diagnosis, triage, patient safety decisions, or clinical use.
-- **Single public ROI benchmark (follow-up internal evaluation):** Evaluated on `37` grouped internal test volumes (`27` inferred bilateral groups) of cropped T1-weighted hippocampus ROIs from MSD Task04 after the dataset was already examined in the earlier volume-level run; does not generalize to whole-brain scans, other anatomies, scanners, or external hospital cohorts.
-- **Proxy participant grouping without confirmed IDs:** Because MSD Task04 provides no confirmed participant identifiers, `group_id = (numeric_volume_id + 1) // 2` is a conservative proxy rule (`0` cross-split proxy overlaps) rather than a verified patient-independent clinical evaluation.
-- **Experimental quality threshold:** The validation `Q1` Dice cutoff (`0.84531`) is a relative benchmark criterion, not a clinically validated acceptance bar.
-- **Uncalibrated entropy and confident failures:** Normalized predictive entropy reflects softmax distribution ambiguity within one deterministic forward pass, not calibrated error probability; confident missegmentations occur.
-- **Review assumptions:** Flagging a case does not prove a reviewer would detect or correct the error, and workload minutes in the simulator are hypothetical illustrations only.
+- **Educational research prototype only:** Not intended for diagnosis, triage, treatment planning, or clinical decision-making.
+- **Single modality and binary target:** Uses preoperative FLAIR MRI only and predicts a single Whole Tumour region; it does not separate edema from necrotic or enhancing tumour subregions, diagnose glioma subtypes, or detect brain metastases.
+- **Restricted internal subset and small test sample:** Trained and evaluated on a deterministic `182`-volume deduplicated subset (`108` train / `37` val / `37` test) of BraTS 2016/2017 glioma cases without external hospital validation or confirmed institutional patient IDs.
+- **Through-plane slice resolution:** Coronal and sagittal views may look vertically softer than axial slices when source clinical FLAIR scans were acquired with thicker axial slice spacing resampled to `1.0 mm` isotropic.
+- **Uncalibrated uncertainty and review assumptions:** Single-pass predictive entropy measures softmax probability ambiguity only (`demo_data/` stores `1/256`-stepped `float16` display entropy with `max_abs_err = 0.001953`, while aggregate metrics use `float32`); low-uncertainty predictions are not guaranteed to be safe to skip clinically, flagging does not prove human error correction, and simulator workload minutes are hypothetical illustrations.
 
 ---
 
@@ -235,4 +223,4 @@ print(
 M.Sc. Data Science candidate - Medical Imaging, Machine Learning and Applied AI
 
 - Authored code in this repository: **MIT License** ([LICENSE](LICENSE))
-- Public MRI data, `demo_data/viewer_cases.npz`, and dashboard MRI screenshots (`images/`): **CC BY-SA 4.0** (https://creativecommons.org/licenses/by-sa/4.0/) - adapted from Medical Segmentation Decathlon Task04 Hippocampus (`release 1.0 04/05/2018`, Vanderbilt University Medical Center; see [demo_data/ATTRIBUTION.md](demo_data/ATTRIBUTION.md))
+- Public MRI arrays (`demo_data/viewer_cases.npz`, `20.43 MiB`) and MRI screenshots (`images/`): **CC BY-SA 4.0** (https://creativecommons.org/licenses/by-sa/4.0/) - adapted from Medical Segmentation Decathlon Task01 BrainTumour (`release 2.0 04/05/2018`, BraTS 2016/2017 benchmark; see [demo_data/ATTRIBUTION.md](demo_data/ATTRIBUTION.md))
