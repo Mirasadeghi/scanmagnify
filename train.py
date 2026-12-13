@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import torch
 from monai.losses import DiceCELoss
+from sklearn.model_selection import GroupShuffleSplit
 
 from evaluate import compute_dice_per_class, compute_mean_foreground_dice
 from model import (
@@ -26,6 +27,21 @@ from model import (
 )
 
 
+def infer_proxy_group_id(case_id: str) -> int:
+    """Infer conservative odd-even proxy group ID: (numeric_volume_id + 1) // 2.
+
+    Used only when confirmed participant identifiers are absent; pairs consecutive
+    odd-even IDs (e.g., 1 & 2, 3 & 4, 359 & 360) into the same inferred group.
+    """
+    token = case_id.rsplit("_", maxsplit=1)[-1]
+    if not token.isdigit():
+        raise ValueError(f"Cannot extract numeric volume ID from case_id '{case_id}'")
+    numeric_id = int(token)
+    if numeric_id < 1:
+        raise ValueError(f"Expected positive numeric volume ID, got {numeric_id} for '{case_id}'")
+    return (numeric_id + 1) // 2
+
+
 def create_or_load_splits(
     data_dir: Path,
     splits_path: Path,
@@ -33,7 +49,7 @@ def create_or_load_splits(
     train_ratio: float = 0.70,
     val_ratio: float = 0.15,
 ) -> dict[str, Any]:
-    """Create or load frozen volume-level train/val/test splits from dataset.json."""
+    """Create or load frozen group-aware train/val/test splits from dataset.json."""
     if splits_path.exists():
         with splits_path.open("r", encoding="utf-8") as handle:
             existing = json.load(handle)
@@ -64,41 +80,75 @@ def create_or_load_splits(
     if n_total < 10:
         raise ValueError(f"Expected at least 10 labeled volumes, found {n_total}")
 
-    rng = np.random.default_rng(seed)
-    shuffled = list(rng.permutation(case_ids))
+    groups = np.array([infer_proxy_group_id(cid) for cid in case_ids], dtype=int)
+    unique_groups, group_sizes = np.unique(groups, return_counts=True)
+    if len(unique_groups) < 3:
+        raise ValueError(f"Need at least 3 inferred groups, found {len(unique_groups)}")
 
-    n_train = round(n_total * train_ratio)
-    n_val = round(n_total * val_ratio)
-    n_test = n_total - n_train - n_val
-    if min(n_train, n_val, n_test) < 1:
-        raise ValueError(f"Invalid split counts: train={n_train}, val={n_val}, test={n_test}")
+    temp_ratio = 1.0 - train_ratio
+    val_within_temp = val_ratio / temp_ratio
+    test_within_temp = 1.0 - val_within_temp
 
-    train_ids = sorted(str(x) for x in shuffled[:n_train])
-    val_ids = sorted(str(x) for x in shuffled[n_train : n_train + n_val])
-    test_ids = sorted(str(x) for x in shuffled[n_train + n_val :])
+    gss_train = GroupShuffleSplit(n_splits=1, test_size=temp_ratio, random_state=seed)
+    train_idx, temp_idx = next(gss_train.split(case_ids, groups=groups))
 
+    gss_val_test = GroupShuffleSplit(n_splits=1, test_size=test_within_temp, random_state=seed)
+    val_rel, test_rel = next(gss_val_test.split(temp_idx, groups=groups[temp_idx]))
+    val_idx = temp_idx[val_rel]
+    test_idx = temp_idx[test_rel]
+
+    train_ids = sorted(case_ids[int(i)] for i in train_idx)
+    val_ids = sorted(case_ids[int(i)] for i in val_idx)
+    test_ids = sorted(case_ids[int(i)] for i in test_idx)
+
+    # Strict volume and inferred-group isolation assertions
     if (
         set(train_ids) & set(val_ids)
         or set(train_ids) & set(test_ids)
         or set(val_ids) & set(test_ids)
     ):
-        raise RuntimeError("Overlap detected across data splits.")
+        raise RuntimeError("Volume overlap detected across data splits.")
+    if len(train_ids) + len(val_ids) + len(test_ids) != n_total:
+        raise RuntimeError("Not all labeled volumes were assigned across splits.")
+
+    train_groups = {infer_proxy_group_id(cid) for cid in train_ids}
+    val_groups = {infer_proxy_group_id(cid) for cid in val_ids}
+    test_groups = {infer_proxy_group_id(cid) for cid in test_ids}
+
+    if (train_groups & val_groups) or (train_groups & test_groups) or (val_groups & test_groups):
+        raise RuntimeError("Inferred proxy group overlap detected across splits.")
 
     payload = {
         "dataset": str(meta.get("name", "Hippocampus")),
         "license": str(meta.get("licence", "CC-BY-SA 4.0")),
         "reference": str(meta.get("reference", "")).strip(),
         "seed": int(seed),
-        "grouping": "volume_level",
+        "grouping": "proxy_bilateral_pairs",
+        "grouping_rule": "group_id = (numeric_volume_id + 1) // 2",
         "grouping_note": (
-            "Dataset filenames and NIfTI headers contain no patient identifiers; "
-            "split is volume-level and patient-level independence cannot be guaranteed."
+            "Dataset filenames and NIfTI headers contain no confirmed participant identifiers. "
+            "Conservative proxy grouping assigns consecutive odd-even volume IDs to the same "
+            "inferred group; this is a group-aware internal evaluation rather than a verified "
+            "patient-independent external validation."
         ),
+        "group_statistics": {
+            "total_labeled_volumes": n_total,
+            "total_inferred_groups": int(len(unique_groups)),
+            "groups_with_two_volumes": int(np.sum(group_sizes == 2)),
+            "groups_with_one_volume": int(np.sum(group_sizes == 1)),
+            "cross_split_group_overlaps": 0,
+        },
         "counts": {
             "total_labeled": n_total,
             "train": len(train_ids),
             "val": len(val_ids),
             "test": len(test_ids),
+        },
+        "group_counts": {
+            "total_groups": int(len(unique_groups)),
+            "train": len(train_groups),
+            "val": len(val_groups),
+            "test": len(test_groups),
         },
         "splits": {
             "train": train_ids,

@@ -937,11 +937,12 @@ def _render_header(
     if mode_cfg["mode"] == "demo":
         mode_text = (
             f"Public demo - precomputed research examples ({viewer_count} viewable cropped "
-            f"hippocampus ROIs from {total_cases} frozen benchmark volumes; no live GPU inference)."
+            f"hippocampus ROIs from {total_cases} group-aware benchmark volumes; "
+            "no live GPU inference)."
         )
     else:
         mode_text = (
-            f"Research benchmark - local frozen test artifacts ({total_cases} cropped "
+            f"Research benchmark - group-aware internal evaluation ({total_cases} cropped "
             "hippocampus ROIs)."
         )
 
@@ -1040,17 +1041,21 @@ def main() -> None:
             ),
         )
 
+    group_counts = summary.get("group_counts", {})
+    group_stats = summary.get("group_statistics", {})
+    n_test_groups = group_counts.get("test")
+    group_suffix = f" ({n_test_groups} inferred groups)" if n_test_groups else ""
     st.markdown(
         "**Key finding:** Good average segmentation performance does not guarantee reliable "
-        f"failure detection. On the {test_metrics['n_cases']} frozen test cases, mean Dice is "
-        f"**{test_metrics['mean_foreground_dice']:.5f}** "
+        f"failure detection. On the {test_metrics['n_cases']} frozen grouped test volumes"
+        f"{group_suffix}, mean Dice is **{test_metrics['mean_foreground_dice']:.5f}** "
         f"(mean HD95 **{test_metrics['hd95_mean_valid_mm']:.4f} mm**), "
-        "yet single-pass predictive entropy shows near-zero error correlation "
+        "yet single-pass predictive entropy shows weak, non-significant error correlation "
         f"(Spearman **rho = {fd_metrics['spearman_rho']:.4f}**, "
-        f"AUROC **{fd_metrics['auroc']:.3f}**) and at a 20% budget "
-        f"({sim_20['n_reviewed']} flagged) captures **{sim_20['low_quality_captured']} of "
-        f"{sim_20['low_quality_total']}** low-quality cases vs "
-        f"**{sim_20['expected_random_captured']:.2f}** expected randomly."
+        f"p = {fd_metrics['spearman_p_value']:.4f}, AUROC **{fd_metrics['auroc']:.3f}**) "
+        f"and at a 20% budget ({sim_20['n_reviewed']} flagged) captures "
+        f"**{sim_20['low_quality_captured']} of {sim_20['low_quality_total']}** "
+        f"low-quality cases vs **{sim_20['expected_random_captured']:.2f}** expected randomly."
     )
 
     # ------------------------------------------------------------------
@@ -1185,8 +1190,11 @@ def main() -> None:
             if layout_mode is None:
                 layout_mode = "2x2 Grid"
 
-        has_360 = "hippocampus_360" in viewer_ids
-        has_087 = "hippocampus_087" in viewer_ids
+        illustrative_items = [
+            item
+            for item in summary.get("illustrative_cases", [])
+            if item.get("case_id") in viewer_ids
+        ]
         tb_row3 = st.columns([1.55, 2.75], vertical_alignment="bottom")
         with tb_row3[0]:
             eval_mode = st.segmented_control(
@@ -1199,22 +1207,16 @@ def main() -> None:
             if eval_mode is None:
                 eval_mode = "Ref contours"
         with tb_row3[1]:
-            if has_360 or has_087:
+            if illustrative_items:
                 st.caption("Illustrative examples (deliberately selected, not random):")
                 with st.container(horizontal=True, vertical_alignment="center"):
-                    if has_360:
+                    for item in illustrative_items:
+                        cid = str(item["case_id"])
                         st.button(
-                            "Confident failure: hippocampus_360 (Dice 0.846, Rank #39)",
-                            key="jump_360",
+                            str(item["button_label"]),
+                            key=f"jump_{item['role']}_{cid}",
                             on_click=_jump_to_case,
-                            args=("hippocampus_360",),
-                        )
-                    if has_087:
-                        st.button(
-                            "High-Dice / high-unc: hippocampus_087 (Dice 0.923, Rank #4)",
-                            key="jump_087",
-                            on_click=_jump_to_case,
-                            args=("hippocampus_087",),
+                            args=(cid,),
                         )
 
     case_row = viewer_df.loc[viewer_df["case_id"] == selected_case].iloc[0]
@@ -1537,6 +1539,10 @@ def main() -> None:
             )
 
     ds_license = summary.get("dataset_license", "CC-BY-SA 4.0")
+    n_groups = group_stats.get("total_inferred_groups", 170)
+    n_size2 = group_stats.get("groups_with_two_volumes", 90)
+    n_size1 = group_stats.get("groups_with_one_volume", 80)
+    cross_overlaps = group_stats.get("cross_split_group_overlaps", 0)
     with st.expander(
         "Dataset, split integrity audit, and responsible AI limitations", icon=":material/info:"
     ):
@@ -1544,27 +1550,26 @@ def main() -> None:
             "- **Educational research prototype:** Not a medical device, not cleared by "
             "regulatory authorities (FDA/CE), and not intended for diagnosis, triage, "
             "or clinical decision-making.\n"
-            f"- **Dataset version and split counts:** MSD Task04 Hippocampus "
-            f"(`release 1.0 04/05/2018`, {ds_license}), `390` volumes (`260` labeled "
-            "`imagesTr` + `130` unlabeled `imagesTs`, omitting IDs `31, 32, 85, 86` "
-            "relative to `1..394`). Internal splits: "
-            f"{split_counts.get('train', 182)} train / {split_counts.get('val', 39)} val / "
-            f"{split_counts.get('test', 39)} frozen test.\n"
-            "- **Confirmed vs suspected participant overlap:** Filenames and NIfTI headers "
-            "contain no confirmed subject IDs. However, statistical inspection of "
-            "consecutive odd-even IDs `(2k-1, 2k)` reveals `100%` matching voxel dtype and "
-            "`r = 0.9996` mean/std intensity correlation across all `195` pairs, strongly "
-            "indicating paired left/right crops from the `195` source participants. Under "
-            "this unconfirmed pairing rule, our random volume-level split has `12` suspected "
-            "train-test, `8` val-test, and `17` train-val cross-split pairs (including "
-            "`hippocampus_360` <-> `359` and `hippocampus_087` <-> `088`). Independent "
-            "subject-level evaluation cannot be claimed without grouped re-evaluation.\n"
+            "- **Group-aware internal evaluation using inferred bilateral hippocampus pairings:** "
+            f"MSD Task04 Hippocampus (`release 1.0 04/05/2018`, {ds_license}) provides `260` "
+            "labeled cropped T1-weighted ROIs (`390` total including unlabeled `imagesTs`). "
+            "Filenames and NIfTI headers contain no confirmed participant IDs; conservative "
+            f"proxy grouping (`group_id = (numeric_id + 1) // 2`) yields `{n_groups}` inferred "
+            f"groups (`{n_size2}` size-2 pairs, `{n_size1}` size-1 singletons). "
+            f"Splits: {split_counts.get('train', 182)} train ({group_counts.get('train', 118)} "
+            f"groups) / {split_counts.get('val', 41)} val ({group_counts.get('val', 25)} groups) "
+            f"/ {split_counts.get('test', 37)} test ({group_counts.get('test', 27)} groups), "
+            f"with `{cross_overlaps}` cross-split proxy group overlaps.\n"
+            "- **Follow-up internal benchmark caveat:** This is a follow-up group-aware "
+            "internal evaluation on an already examined dataset rather than an external clinical "
+            "validation, and true patient-level independence cannot be guaranteed without "
+            "confirmed participant IDs.\n"
             "- **Experimental low-quality criterion:** Defined on validation data "
             f"(lower quartile Q1 Dice = {dice_cutoff:.5f}) prior to test evaluation, "
             "not as a clinical acceptance threshold.\n"
-            "- **Uncalibrated uncertainty:** Normalized predictive entropy captures softmax "
-            "class distribution ambiguity only; it is not calibrated probability of error and "
-            "models can produce confident segmentation failures."
+            "- **Uncalibrated uncertainty:** Single-pass normalized predictive entropy captures "
+            "softmax class distribution ambiguity only; it is not calibrated probability of error "
+            "and models can produce confident segmentation failures."
         )
 
 

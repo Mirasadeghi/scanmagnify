@@ -353,6 +353,100 @@ def _evaluate_cases_with_model(
     return pd.DataFrame(records), arrays
 
 
+def _select_illustrative_cases(ranked_df: pd.DataFrame) -> list[dict[str, Any]]:
+    """Select illustrative benchmark cases dynamically using descriptive criteria.
+
+    Never fabricates a confident failure if none exists below the test median uncertainty.
+    """
+    n_cases = len(ranked_df)
+    if n_cases == 0:
+        return []
+
+    illustrative: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    med_unc = float(ranked_df["uncertainty_score"].median())
+    med_dice = float(ranked_df["mean_dice"].median())
+
+    low_q_df = ranked_df[ranked_df["is_low_quality"]]
+    if not low_q_df.empty:
+        cand = low_q_df.sort_values(
+            by=["uncertainty_score", "mean_dice", "case_id"],
+            ascending=[True, True, True],
+            kind="mergesort",
+        ).iloc[0]
+        if float(cand["uncertainty_score"]) < med_unc:
+            cid = str(cand["case_id"])
+            used_ids.add(cid)
+            illustrative.append(
+                {
+                    "case_id": cid,
+                    "role": "low_uncertainty_failure",
+                    "button_label": (
+                        f"Low-unc failure: {cid} "
+                        f"(Dice {cand['mean_dice']:.3f}, Rank #{int(cand['review_rank'])})"
+                    ),
+                    "description": (
+                        "Observed low-quality segmentation with below-median uncertainty."
+                    ),
+                    "mean_dice": round(float(cand["mean_dice"]), 5),
+                    "uncertainty_score": round(float(cand["uncertainty_score"]), 5),
+                    "review_rank": int(cand["review_rank"]),
+                }
+            )
+
+    n_budget_20 = max(1, math.floor(n_cases * 0.20))
+    flagged_high_dice = ranked_df[
+        (ranked_df["review_rank"] <= n_budget_20)
+        & (ranked_df["mean_dice"] >= med_dice)
+        & (~ranked_df["case_id"].isin(used_ids))
+    ]
+    if not flagged_high_dice.empty:
+        cand2 = flagged_high_dice.sort_values(
+            by=["mean_dice", "review_rank"],
+            ascending=[False, True],
+            kind="mergesort",
+        ).iloc[0]
+        cid2 = str(cand2["case_id"])
+        illustrative.append(
+            {
+                "case_id": cid2,
+                "role": "high_dice_high_uncertainty",
+                "button_label": (
+                    f"High-Dice / high-unc: {cid2} "
+                    f"(Dice {cand2['mean_dice']:.3f}, Rank #{int(cand2['review_rank'])})"
+                ),
+                "description": (
+                    "Above-median Dice case ranked in the top 20% review priority queue."
+                ),
+                "mean_dice": round(float(cand2["mean_dice"]), 5),
+                "uncertainty_score": round(float(cand2["uncertainty_score"]), 5),
+                "review_rank": int(cand2["review_rank"]),
+            }
+        )
+    else:
+        remaining = ranked_df[~ranked_df["case_id"].isin(used_ids)].copy()
+        if not remaining.empty:
+            remaining["dist_med"] = (remaining["mean_dice"] - med_dice).abs()
+            cand2 = remaining.sort_values(by=["dist_med", "case_id"], kind="mergesort").iloc[0]
+            cid2 = str(cand2["case_id"])
+            illustrative.append(
+                {
+                    "case_id": cid2,
+                    "role": "typical_case",
+                    "button_label": (
+                        f"Typical case: {cid2} "
+                        f"(Dice {cand2['mean_dice']:.3f}, Rank #{int(cand2['review_rank'])})"
+                    ),
+                    "description": "Case nearest the frozen test median foreground Dice.",
+                    "mean_dice": round(float(cand2["mean_dice"]), 5),
+                    "uncertainty_score": round(float(cand2["uncertainty_score"]), 5),
+                    "review_rank": int(cand2["review_rank"]),
+                }
+            )
+
+    return illustrative
+
+
 def _build_demo_bundle(
     artifacts_dir: Path,
     demo_dir: Path,
@@ -366,13 +460,22 @@ def _build_demo_bundle(
     n_cases = len(ranked_df)
 
     # Select representative subset across review priority spectrum:
-    # top 6 highest priority, 3 near median, 3 lowest priority (at most 12 unique cases).
-    top_idx = list(range(min(6, n_cases)))
+    # ensure illustrative cases are included, then fill up to 12 cases across top/mid/bottom ranks.
+    illustrative_ids = [item["case_id"] for item in summary.get("illustrative_cases", [])]
+    top_ids = ranked_df.iloc[: min(6, n_cases)]["case_id"].tolist()
     mid_start = max(0, (n_cases // 2) - 1)
-    mid_idx = list(range(mid_start, min(mid_start + 3, n_cases)))
-    bot_idx = list(range(max(0, n_cases - 3), n_cases))
-    selected_indices = sorted(set(top_idx + mid_idx + bot_idx))
-    demo_case_ids = ranked_df.iloc[selected_indices]["case_id"].tolist()
+    mid_ids = ranked_df.iloc[mid_start : min(mid_start + 3, n_cases)]["case_id"].tolist()
+    bot_ids = ranked_df.iloc[max(0, n_cases - 3) :]["case_id"].tolist()
+
+    ordered_candidates: list[str] = []
+    for cid in illustrative_ids + top_ids + mid_ids + bot_ids:
+        if cid not in ordered_candidates:
+            ordered_candidates.append(cid)
+        if len(ordered_candidates) >= min(12, n_cases):
+            break
+
+    rank_order = {cid: i for i, cid in enumerate(ranked_df["case_id"].tolist())}
+    demo_case_ids = sorted(ordered_candidates, key=lambda cid: rank_order[cid])
 
     demo_arrays: dict[str, np.ndarray] = {}
     for cid in demo_case_ids:
@@ -396,19 +499,36 @@ def _build_demo_bundle(
     if hist_src.exists():
         shutil.copy2(hist_src, demo_dir / "training_history.json")
 
+    ref_name = splits_meta.get("reference", "Vanderbilt University Medical Center")
+    ds_lic = splits_meta.get("license", "CC-BY-SA 4.0")
     attribution = (
-        "# Public Demo Data Attribution\n\n"
-        "Source dataset: Medical Segmentation Decathlon - Task04 Hippocampus\n"
-        f"Reference: {splits_meta.get('reference', 'Vanderbilt University Medical Center')}\n"
-        f"Dataset license: {splits_meta.get('license', 'CC-BY-SA 4.0')}\n"
-        "Official URL: https://medicaldecathlon.com/\n\n"
-        "This directory contains a small precomputed subset of canonical T1-weighted MRI\n"
-        f"hippocampus ROI volumes ({len(demo_case_ids)} of {n_cases} frozen test cases) "
-        "alongside\n"
-        "model-generated predictions and predictive entropy maps from ScanMagnify,\n"
-        f"plus the aggregate evaluation tables for the full {n_cases}-case frozen test split.\n\n"
-        "The ScanMagnify source code is licensed under MIT (see repository LICENSE).\n"
-        "The medical MRI volumes and reference masks remain under CC BY-SA 4.0.\n"
+        "# Public Demo Data Attribution and CC BY-SA 4.0 Notice\n\n"
+        "- **Title:** Medical Segmentation Decathlon - Task04 Hippocampus "
+        "(`release 1.0 04/05/2018`)\n"
+        f"- **Author / Source:** {ref_name} (via Medical Segmentation Decathlon)\n"
+        "- **Official Source URL:** https://medicaldecathlon.com/ "
+        "(AWS Open Data archive: `s3://msd-for-monai/Task04_Hippocampus.tar`)\n"
+        f"- **License:** Creative Commons Attribution-ShareAlike 4.0 International ({ds_lic})\n"
+        "- **License Text:** https://creativecommons.org/licenses/by-sa/4.0/\n\n"
+        "## Derivative and Subset Notice (Modifications Made)\n\n"
+        "This repository includes two derivative/subset artifacts derived from the "
+        "CC BY-SA 4.0 MRI source volumes:\n\n"
+        f"1. **`demo_data/viewer_cases.npz`:** Contains `{len(demo_case_ids)}` representative "
+        "canonical RAS+ cropped T1-weighted hippocampus MRI ROI volumes (per-volume z-score "
+        "normalized and stored as `float16` for compact web demo display) from the "
+        f"`{n_cases}` frozen group-aware internal test cases (`390`-volume release), "
+        "paired with ScanMagnify 3D U-Net predicted masks and normalized predictive entropy "
+        "maps, alongside aggregate evaluation tables (`evaluation_summary.json`, "
+        f"`case_results.csv`) covering all `{n_cases}` test cases.\n"
+        "2. **`images/dashboard-overview.png` and `images/segmentation-uncertainty.png`:** "
+        "Application screenshots displaying rendered slices of the same CC BY-SA 4.0 cropped "
+        "hippocampus MRI ROIs with overlaid segmentation contours and entropy maps.\n\n"
+        "Per CC BY-SA 4.0 ShareAlike terms, these adapted MRI subsets, derivative "
+        "masks/entropy arrays, and derivative medical image screenshots remain licensed under "
+        "**CC BY-SA 4.0** (https://creativecommons.org/licenses/by-sa/4.0/).\n\n"
+        "The ScanMagnify Python source code (`model.py`, `train.py`, `evaluate.py`, "
+        "`dashboard.py`, `tests/`) is licensed separately under the **MIT License** "
+        "(see repository [LICENSE](../LICENSE)).\n"
     )
     (demo_dir / "ATTRIBUTION.md").write_text(attribution, encoding="utf-8")
 
@@ -475,6 +595,7 @@ def run_evaluation(
 
     fd_metrics = compute_failure_detection_metrics(ranked_df)
     budget_20 = simulate_review_policy(ranked_df, review_capacity_pct=20.0)
+    illustrative_cases = _select_illustrative_cases(ranked_df)
 
     ant_hd_valid = ranked_df["hd95_anterior_mm"].dropna()
     post_hd_valid = ranked_df["hd95_posterior_mm"].dropna()
@@ -484,9 +605,12 @@ def run_evaluation(
         "dataset": splits_meta.get("dataset", "Hippocampus"),
         "dataset_license": splits_meta.get("license", "CC-BY-SA 4.0"),
         "dataset_reference": splits_meta.get("reference", "Vanderbilt University Medical Center"),
-        "grouping": splits_meta.get("grouping", "volume_level"),
+        "grouping": splits_meta.get("grouping", "proxy_bilateral_pairs"),
+        "grouping_rule": splits_meta.get("grouping_rule", ""),
         "grouping_note": splits_meta.get("grouping_note", ""),
+        "group_statistics": splits_meta.get("group_statistics", {}),
         "split_counts": splits_meta.get("counts", {}),
+        "group_counts": splits_meta.get("group_counts", {}),
         "checkpoint_metadata": ckpt_meta,
         "evaluation_device": device.type,
         "uncertainty_policy": POLICY_NAME,
@@ -526,6 +650,7 @@ def run_evaluation(
         },
         "failure_detection": fd_metrics,
         "review_budget_20pct": budget_20,
+        "illustrative_cases": illustrative_cases,
     }
 
     artifacts_dir.mkdir(parents=True, exist_ok=True)

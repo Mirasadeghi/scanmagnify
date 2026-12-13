@@ -32,6 +32,7 @@ from evaluate import (
     rank_cases_for_review,
     simulate_review_policy,
 )
+from train import create_or_load_splits, infer_proxy_group_id
 
 
 def test_dice_perfect_disjoint_and_empty_mask_cases() -> None:
@@ -374,17 +375,85 @@ def test_render_single_viewport_all_modes_preserves_inputs() -> None:
     assert np.array_equal(sl_ent, ent_before)
 
 
+def test_proxy_group_isolation_and_split_completeness(tmp_path: Path) -> None:
+    assert infer_proxy_group_id("hippocampus_001") == 1
+    assert infer_proxy_group_id("hippocampus_002") == 1
+    assert infer_proxy_group_id("hippocampus_003") == 2
+    assert infer_proxy_group_id("hippocampus_004") == 2
+    assert infer_proxy_group_id("hippocampus_359") == 180
+    assert infer_proxy_group_id("hippocampus_360") == 180
+
+    data_dir = tmp_path / "Task04"
+    (data_dir / "imagesTr").mkdir(parents=True)
+    (data_dir / "labelsTr").mkdir(parents=True)
+
+    # 15 paired groups (IDs 1..30) + 4 singleton groups (IDs 31, 33, 35, 37)
+    num_ids = list(range(1, 31)) + [31, 33, 35, 37]
+    training_entries = []
+    for nid in num_ids:
+        cid = f"hippocampus_{nid:03d}"
+        img_rel = f"imagesTr/{cid}.nii.gz"
+        lbl_rel = f"labelsTr/{cid}.nii.gz"
+        (data_dir / img_rel).write_bytes(b"")
+        (data_dir / lbl_rel).write_bytes(b"")
+        training_entries.append({"image": f"./{img_rel}", "label": f"./{lbl_rel}"})
+
+    (data_dir / "dataset.json").write_text(
+        json.dumps(
+            {"name": "Hippocampus", "licence": "CC-BY-SA 4.0", "training": training_entries}
+        ),
+        encoding="utf-8",
+    )
+
+    splits_path = tmp_path / "splits.json"
+    payload = create_or_load_splits(data_dir=data_dir, splits_path=splits_path, seed=42)
+
+    tr = payload["splits"]["train"]
+    va = payload["splits"]["val"]
+    te = payload["splits"]["test"]
+    all_assigned = tr + va + te
+    assert len(all_assigned) == len(num_ids)
+    assert len(set(all_assigned)) == len(num_ids)
+
+    tr_g = {infer_proxy_group_id(c) for c in tr}
+    va_g = {infer_proxy_group_id(c) for c in va}
+    te_g = {infer_proxy_group_id(c) for c in te}
+    assert not (tr_g & va_g)
+    assert not (tr_g & te_g)
+    assert not (va_g & te_g)
+    assert payload["group_statistics"]["cross_split_group_overlaps"] == 0
+
+
 def test_real_demo_bundle_benchmark_integrity() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     cfg = resolve_artifact_config(base_dir=repo_root, mode="demo")
     summary, df, arrays, _ = load_dashboard_artifacts(cfg["data_dir"])
 
-    assert summary["test_metrics"]["mean_foreground_dice"] == pytest.approx(0.88031)
-    assert summary["test_metrics"]["hd95_mean_valid_mm"] == pytest.approx(1.3046)
-    assert summary["failure_detection"]["spearman_rho"] == pytest.approx(0.0121457, abs=1e-5)
-    assert summary["failure_detection"]["auroc"] == pytest.approx(0.364706, abs=1e-4)
-    assert len(df) == 39
+    assert summary["grouping"] == "proxy_bilateral_pairs"
+    assert summary["test_metrics"]["n_cases"] == len(df)
+    assert len(df) == summary["split_counts"]["test"]
 
-    for cid in ("hippocampus_360", "hippocampus_087"):
+    in_viewer_ids = df.loc[df["in_viewer"], "case_id"].tolist()
+    assert len(in_viewer_ids) == summary["demo_viewer_case_count"]
+    for cid in in_viewer_ids:
         assert f"{cid}__image" in arrays
+        assert f"{cid}__pred" in arrays
+        assert f"{cid}__gt" in arrays
         assert f"{cid}__entropy" in arrays
+
+    for item in summary.get("illustrative_cases", []):
+        assert item["case_id"] in in_viewer_ids
+        row = df.loc[df["case_id"] == item["case_id"]].iloc[0]
+        assert float(row["mean_dice"]) == pytest.approx(item["mean_dice"], abs=1e-4)
+        assert float(row["uncertainty_score"]) == pytest.approx(item["uncertainty_score"], abs=1e-4)
+        assert int(row["review_rank"]) == int(item["review_rank"])
+
+    splits_file = repo_root / "artifacts" / "splits.json"
+    if splits_file.is_file():
+        splits = json.loads(splits_file.read_text(encoding="utf-8"))
+        tr_g = {infer_proxy_group_id(c) for c in splits["splits"]["train"]}
+        va_g = {infer_proxy_group_id(c) for c in splits["splits"]["val"]}
+        te_g = {infer_proxy_group_id(c) for c in splits["splits"]["test"]}
+        assert not (tr_g & va_g)
+        assert not (tr_g & te_g)
+        assert not (va_g & te_g)
